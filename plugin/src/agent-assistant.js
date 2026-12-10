@@ -1,0 +1,355 @@
+// DSH Agent 运行时（实验）：每 OLAP 标签一个隐藏 DSH Agent/Session。
+//
+// 设计：
+// - 会话用 `meta:{origin:'subagent'}`、不挂 workspace、不设 cwd，因此不出现在 DSH 会话列表；
+//   受 DSH 持久化限制仍会落盘（用户已确认可接受）。
+// - 每标签一个 session；session id 记录在 default/settings.json 的 agents 映射中，重启可 resume。
+// - Agent 工具收窄为工作台 4 个工具（复用 assistant-tools 的只读/动作桥），
+//   系统提示词追加工作台提示；模型选择通过 agent/request waterfall 每轮读取 settings。
+// - 历史直接取 DSH session 的 deriveMessages（每标签独立、跨重启保留）。
+import { randomUUID } from 'node:crypto'
+
+import { TOOL_DEFS, createToolExecutor } from './assistant-tools.js'
+import {
+  MAX_TOKENS, buildSystemPrompt, buildStateBlock, resolveSelectedRoute, toolLabel,
+} from './assistant.js'
+
+const AGENT_PROMPT_SECTION = 'yh-olap-workbench'
+const STATE_MARKER = '\n\n'
+const MAX_HISTORY = 200
+
+function textOfContent(content) {
+  if (!Array.isArray(content)) return ''
+  return content.filter(function (b) { return b && b.type === 'text' && typeof b.text === 'string' }).map(function (b) { return b.text }).join('')
+}
+
+/** 从 DSH session 的派生消息里恢复 UI 历史（去掉注入的状态块前缀）。 */
+function toHistoryMessages(messages) {
+  const out = []
+  for (const m of Array.isArray(messages) ? messages.slice(-MAX_HISTORY) : []) {
+    if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue
+    let text = textOfContent(m.content)
+    // DSH 的工作目录/沙箱 runtime context 是必需上下文，会作为 user 消息落进 session；
+    // 它不是用户说的话，恢复 UI 历史时跳过。
+    if (m.role === 'user' && /^(?:Current runtime context\.|当前运行时上下文)/.test(text)) continue
+    if (m.role === 'user' && text.indexOf('[当前工作台]') === 0) {
+      const cut = text.indexOf(STATE_MARKER)
+      if (cut >= 0) text = text.slice(cut + STATE_MARKER.length)
+    }
+    text = String(text || '').trim()
+    if (!text) continue
+    out.push({ id: String(m.id || randomUUID()), role: m.role, text: text })
+  }
+  return out
+}
+
+function toolOutputSchema() {
+  return { type: 'object', additionalProperties: true }
+}
+
+function cloneState(raw) {
+  try { return JSON.parse(JSON.stringify(raw && typeof raw === 'object' ? raw : { tabs: [], activeTab: 0 })) } catch (e) { return { tabs: [], activeTab: 0 } }
+}
+
+/**
+ * @param {object} deps
+ * @param {object} deps.ctx - host ctx（plugin apply 的 ctx）
+ * @param {(wid:string)=>Promise<object>} deps.loadSettings
+ * @param {(wid:string, patch:object)=>Promise<object>} deps.saveSettings
+ * @param {(res:object,wid:string,action:object,timeoutMs?:number)=>Promise<object>} deps.askClient
+ * @param {(payload:object,timeoutSec?:number,signal?:AbortSignal)=>Promise<object>} deps.runSqlFull
+ * @param {(kind:string,args:object)=>Promise<object>} deps.runMetadata
+ */
+export function createAgentAssistant(deps) {
+  const ctx = deps.ctx
+  const handles = new Map() // sessionId -> { handle, wid, tabId }
+  const sessionByTab = new Map() // `${wid}|${tabId}` -> sessionId
+  const tabBySession = new Map() // sessionId -> { wid, tabId }
+  const pending = new Map() // `${wid}|${tabId}` -> Promise
+  const turns = new Map() // sessionId -> turn
+
+  function tabKey(wid, tabId) { return String(wid) + '|' + String(tabId === undefined || tabId === null ? 'active' : tabId) }
+
+  function selectedModel(settings) {
+    return settings && settings.model && settings.model.provider && settings.model.model ? settings.model : null
+  }
+
+  function newSessionId(wid, tabId) {
+    return 'olap-wb-' + String(wid).replace(/[^a-zA-Z0-9._-]/g, '') + '-t' + String(tabId) + '-' + randomUUID().slice(0, 8)
+  }
+
+  async function exists(sessionId) {
+    try {
+      const persistence = ctx.get('sessionPersistence')
+      if (!persistence || typeof persistence.stat !== 'function') return false
+      const snap = await persistence.stat(sessionId)
+      return !!snap
+    } catch (e) { return false }
+  }
+
+  function setupFor(wid) {
+    return async function setup(agentCtx) {
+      // 收窄工具：inherit 的全局/preset 工具全部 deny，只剩本插件注册的工具。
+      try {
+        const inherited = (agentCtx.tools && typeof agentCtx.tools.schemas === 'function' ? agentCtx.tools.schemas() : []).map(function (t) { return t && t.name }).filter(Boolean)
+        if (inherited.length) agentCtx.tools.restrict({ deny: inherited })
+      } catch (e) { /* 收窄失败时由调用方记录；不影响创建 */ }
+      // 即使之后有全局/MCP 工具动态挂进来，也禁止工作台 Agent 执行工作台以外的工具。
+      try {
+        const allowed = new Set(TOOL_DEFS.map(function (d) { return d.name }))
+        if (typeof agentCtx.tools.guard === 'function') {
+          agentCtx.tools.guard(function (execution) {
+            return allowed.has(execution && execution.name) ? undefined : 'OLAP 工作台只允许工作台工具'
+          })
+        }
+      } catch (e) { /* ignore */ }
+      for (const def of TOOL_DEFS) {
+        agentCtx.tools.register({
+          name: def.name,
+          description: def.description,
+          parameters: def.parameters,
+          output: {
+            schema: toolOutputSchema(),
+            render: function (args, value) {
+              let text = ''
+              try { text = JSON.stringify(value) } catch (e) { text = String(value) }
+              return [{ type: 'text', text: String(text).slice(0, 14000) }]
+            },
+          },
+          execute: async function (args, exec) {
+            const turn = turns.get(exec.agent && exec.agent.id)
+            if (!turn) throw new Error('工作台回合已结束，工具调用被丢弃')
+            return runTool(turn, def.name, args, exec)
+          },
+        })
+      }
+      try {
+        // 用 complete 段替换 DSH 全局 coding-agent 提示词，避免模型以为自己有 shell/文件工具。
+        agentCtx.systemPrompt.section({ name: AGENT_PROMPT_SECTION, order: 0, complete: true, text: buildSystemPrompt({ hasWiki: false, readOnly: true }) })
+        agentCtx.systemPrompt.suppressRuntimeContext()
+      } catch (e) { /* ignore */ }
+      // 模型选择：每轮读取工作台 settings，覆盖 Agent 创建时的 route。
+      try {
+        agentCtx.on('agent/request', async function (payload, next) {
+          const base = await next()
+          try {
+            const settings = await deps.loadSettings(wid)
+            const route = await resolveSelectedRoute(ctx, selectedModel(settings))
+            if (!route) return base
+            return Object.assign({}, base, { provider: route.provider, model: route.model, maxTokens: base.maxTokens || MAX_TOKENS })
+          } catch (e) { return base }
+        })
+      } catch (e) { /* ignore */ }
+    }
+  }
+
+  async function ensureAgent(wid, tabId, signal) {
+    const key = tabKey(wid, tabId)
+    const cached = sessionByTab.get(key)
+    if (cached && handles.has(cached)) return handles.get(cached).handle
+    if (pending.has(key)) return pending.get(key)
+    const task = (async function () {
+      const settings = await deps.loadSettings(wid)
+      const rec = settings && settings.agents && settings.agents[String(tabId)]
+      let sessionId = rec && rec.sessionId ? String(rec.sessionId) : ''
+      const agents = ctx.get('agents')
+      if (!agents) throw new Error('DSH agents 服务未就绪，无法启动工作台助手')
+      const options = await agentOptions(settings)
+      let handle = null
+      if (sessionId && await exists(sessionId)) {
+        try {
+          handle = await agents.resume({ resumeSessionId: sessionId, agentOptions: options, setup: setupFor(wid) })
+        } catch (e) { handle = null; sessionId = '' }
+      }
+      if (!handle) {
+        sessionId = sessionId || newSessionId(wid, tabId)
+        handle = await agents.create({ sessionId: sessionId, meta: { origin: 'subagent' }, agentOptions: options, setup: setupFor(wid) })
+        // 重新读一次 settings 再合并，避免两个标签并发首聊时后写覆盖前一个映射。
+        let latest = settings
+        try { latest = await deps.loadSettings(wid) } catch (e) { latest = settings }
+        const agentsMap = Object.assign({}, latest.agents || {}, { [String(tabId)]: { sessionId: sessionId, createdAt: Date.now() } })
+        try { await deps.saveSettings(wid, { agents: agentsMap }) } catch (e) { /* ignore */ }
+      }
+      // 隐藏会话不需要自动标题（会额外打一次模型）；首建时写死标题即可抑制自动生成。
+      try {
+        const titleSvc = ctx.get('sessionTitle')
+        if (titleSvc && typeof titleSvc.get === 'function' && !titleSvc.get(handle.agent.session) && typeof titleSvc.rename === 'function') {
+          titleSvc.rename(handle.agent.session, 'OLAP 标签 ' + String(tabId))
+        }
+      } catch (e) { /* ignore */ }
+      handles.set(sessionId, { handle: handle, wid: wid, tabId: tabId })
+      sessionByTab.set(key, sessionId)
+      tabBySession.set(sessionId, { wid: wid, tabId: tabId })
+      return handle
+    })()
+    pending.set(key, task)
+    try { return await task } finally { pending.delete(key) }
+  }
+
+  async function agentOptions(settings) {
+    // 保存的模型可能已失效：创建/恢复前先经过 resolveSelectedRoute 校验并回退默认。
+    const route = await resolveSelectedRoute(ctx, selectedModel(settings))
+    if (!route) return { maxTokens: MAX_TOKENS }
+    return { provider: route.provider, model: route.model, maxTokens: MAX_TOKENS }
+  }
+
+  async function runTool(turn, name, args, exec) {
+    const startedAt = Date.now()
+    const callId = String(exec.callId || randomUUID())
+    try { turn.emit({ type: 'tool', phase: 'start', id: callId, name: name, label: toolLabel(name) }) } catch (e) { /* ignore */ }
+    let result = null
+    let error = ''
+    try {
+      const executor = createToolExecutor({
+        getState: function () { return turn.state },
+        applyAction: function (action) { return deps.askClient(turn.res, turn.wid, action) },
+        runSql: function (a) {
+          return deps.runSqlFull({ sql: a.sql, engine: a.engine, dsId: a.dsId, params: a.params, executeConfigs: a.executeConfigs }, a.timeoutSec, exec.signal)
+        },
+        metadata: function (kind, a) { return deps.runMetadata(kind, a) },
+        signal: exec.signal,
+      })
+      result = await executor.call(name, args)
+      if (!result || result.ok === false) error = (result && (result.error || result.summary)) || '工具执行失败'
+    } catch (e) {
+      error = String((e && e.message) || e)
+    }
+    const ok = !error
+    const summary = ok ? String((result && result.summary) || '完成') : String(error)
+    const ms = Date.now() - startedAt
+    try { turn.toolSummaries.push({ name: name, label: toolLabel(name), ok: ok, summary: summary, ms: ms }) } catch (e) { /* ignore */ }
+    try { turn.emit({ type: 'tool', phase: 'end', id: callId, name: name, label: toolLabel(name), ok: ok, summary: summary.slice(0, 500), ms: ms }) } catch (e) { /* ignore */ }
+    if (!ok) throw new Error(summary)
+    let value = result
+    try { value = JSON.parse(JSON.stringify(result)) } catch (e) { value = { ok: true, summary: summary } }
+    return value
+  }
+
+  /**
+   * 一轮工作台对话。调用方负责 SSE 头/activeChats/180s 硬超时；这里只驱动 Agent。
+   * @returns {Promise<{assistantMsg: object|null, failed: string, interrupted: boolean, sessionId: string}>}
+   */
+  async function runTurn(opts) {
+    const wid = opts.wid
+    const tabId = opts.tabId
+    const abort = opts.abort
+    const emit = opts.emit
+    const handle = await ensureAgent(wid, tabId, abort && abort.signal)
+    const agent = handle.agent
+    const sessionId = agent.id
+    const turn = {
+      wid: wid, tabId: tabId, res: opts.res, emit: emit, state: cloneState(opts.state),
+      toolSummaries: [], errors: [], aborted: false,
+    }
+    turns.set(sessionId, turn)
+    let streamedText = ''
+    const offs = []
+    try {
+      const streamHandler = function (payload) {
+        try {
+          if (!payload || payload.agent !== agent) return
+          const frame = payload.frame
+          if (frame && frame.type === 'chunk' && frame.chunk && frame.chunk.type === 'text-delta' && frame.chunk.text) {
+            streamedText += frame.chunk.text
+            emit({ type: 'text', text: frame.chunk.text })
+          }
+        } catch (e) { /* ignore */ }
+      }
+      const errorHandler = function (payload) {
+        try {
+          if (payload && payload.agent === agent && payload.error) {
+            turn.errors.push(String((payload.error && payload.error.message) || payload.error))
+            console.error('[yh-olap] agent/error:', (payload.error && payload.error.stack) || payload.error)
+          }
+        } catch (e) { /* ignore */ }
+      }
+      offs.push(ctx.on('agent/assistant-stream', streamHandler))
+      offs.push(ctx.on('agent/error', errorHandler))
+      const onAbort = function () {
+        turn.aborted = true
+        try { agent.cancel({ kind: 'user' }) } catch (e) { /* ignore */ }
+      }
+      if (abort && abort.signal) {
+        if (abort.signal.aborted) onAbort()
+        else abort.signal.addEventListener('abort', onAbort, { once: true })
+      }
+      var removeAbort = function () { try { if (abort && abort.signal) abort.signal.removeEventListener('abort', onAbort) } catch (e) { /* ignore */ } }
+      const userText = buildStateBlock(cloneState(opts.state)) + STATE_MARKER + String(opts.message || '')
+      const userMsg = { id: randomUUID(), role: 'user', content: [{ type: 'text', text: userText }], source: { kind: 'user' } }
+      agent.followup(userMsg)
+      await agent.whenIdle()
+      const interrupted = !!(abort && abort.signal && abort.signal.aborted)
+      const failed = !interrupted && turn.errors.length ? turn.errors[0] : ''
+      let text = streamedText.trim()
+      if (!text && !failed && !interrupted) {
+        // 兜底：从 session 派生最后一条 assistant 文本（某些 provider 只在最终消息给文本）
+        try {
+          const all = agent.session.deriveMessages()
+          let start = -1
+          for (let i = all.length - 1; i >= 0; i--) { if (all[i] && all[i].role === 'user') { start = i; break } }
+          for (let i = all.length - 1; i > start; i--) {
+            const m = all[i]
+            if (m && m.role === 'assistant') {
+              const t = textOfContent(m.content).trim()
+              if (t) { text = t; break }
+            }
+          }
+        } catch (e) { /* ignore */ }
+      }
+      let assistantMsg = null
+      if (text) assistantMsg = { id: randomUUID(), role: 'assistant', text: text, tools: turn.toolSummaries, interrupted: interrupted || turn.aborted, at: new Date().toISOString() }
+      else if (interrupted || turn.aborted) assistantMsg = { id: randomUUID(), role: 'assistant', text: '（本轮回复已中断）', interrupted: true, at: new Date().toISOString() }
+      else if (failed) assistantMsg = { id: randomUUID(), role: 'assistant', text: failed, isError: true, at: new Date().toISOString() }
+      if (!failed && !interrupted && !text) {
+        assistantMsg = { id: randomUUID(), role: 'assistant', text: '（模型没有返回文本，请重试）', isError: true, at: new Date().toISOString() }
+      }
+      return { assistantMsg: assistantMsg, failed: failed, interrupted: interrupted || turn.aborted, sessionId: sessionId }
+    } finally {
+      try { removeAbort() } catch (e) { /* ignore */ }
+      for (const off of offs) { try { if (typeof off === 'function') off() } catch (e) { /* ignore */ } }
+      turns.delete(sessionId)
+    }
+  }
+
+  async function bootstrap(wid, tabId) {
+    // 没聊过的标签不预建会话，避免只为看一眼就落一个隐藏 Agent/Session。
+    const settings = await deps.loadSettings(wid)
+    const rec = settings && settings.agents && settings.agents[String(tabId)]
+    if (!rec || !rec.sessionId) return { sessionId: null, messages: [] }
+    const handle = await ensureAgent(wid, tabId)
+    let messages = []
+    try { messages = toHistoryMessages(handle.agent.session.deriveMessages()) } catch (e) { messages = [] }
+    return { sessionId: handle.agent.id, messages: messages }
+  }
+
+  async function clear(wid, tabId) {
+    const key = tabKey(wid, tabId)
+    const sessionId = sessionByTab.get(key)
+    const rec = handles.get(sessionId)
+    handles.delete(sessionId)
+    tabBySession.delete(sessionId)
+    sessionByTab.delete(key)
+    if (rec && rec.handle && typeof rec.handle.dispose === 'function') {
+      try { await rec.handle.dispose() } catch (e) { /* ignore */ }
+    }
+    const settings = await deps.loadSettings(wid)
+    const agents = Object.assign({}, settings.agents || {})
+    delete agents[String(tabId)]
+    try { await deps.saveSettings(wid, { agents: agents }) } catch (e) { /* ignore */ }
+    return { ok: true }
+  }
+
+  async function dropTab(wid, tabId) {
+    return clear(wid, tabId)
+  }
+
+  function dispose() {
+    for (const rec of handles.values()) { try { rec.handle.dispose() } catch (e) { /* ignore */ } }
+    handles.clear()
+    sessionByTab.clear()
+    tabBySession.clear()
+    turns.clear()
+  }
+
+  return { ensureAgent, runTurn, bootstrap, clear, dropTab, dispose, _internal: { toHistoryMessages } }
+}

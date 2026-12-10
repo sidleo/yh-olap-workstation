@@ -1,18 +1,23 @@
-// yh-olap 独立工作站插件 Host 半（plain ESM，Node 端，独立实现）。
-// 职责：网络/认证/OLAP API 代理 + `olap` 模型工具 + 反向命令队列 +
-//       本地工作区多文件持久化（sql/params）。
-// 客户端 RPC 统一 POST /api/yh-olap/rpc 分发到 handles/queues/wsHandlers 表。
-// 文件读写用 node:fs；模型工具经 ctx.tools.register(tool)。
+// yh-olap 工作台插件 Host 半（plain ESM，Node 端，独立实现）。
+// 职责：网络/认证/OLAP API 代理 + 单工作区本地持久化（sql/params/chat）+
+//       工作台助手：默认走隐藏 DSH Agent（每 OLAP 标签一个 Session）；可用
+//       YH_OLAP_ASSISTANT_RUNTIME=classic 回退插件自有 LLM 工具循环。
+// 客户端 RPC 统一 POST /api/yh-olap/rpc；助手走 POST /api/yh-olap/chat（SSE）。
 
 import { spawn } from 'node:child_process'
-import { readFile, writeFile, mkdir, readdir, rm, stat } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { readFile, writeFile, mkdir, chmod } from 'node:fs/promises'
+import { dirname } from 'node:path'
 import { homedir } from 'node:os'
 
-// ===== WORKSTATION: 独立工作站插件 =====
-// 本地工作区多文件持久化（sql/params）。
+import { WORKBENCH_ID, ensureWorkbench, listWorkspace, saveWorkspace, readWorkspace, removeWorkspace, loadChat, saveChat, safeWorkbenchId, loadSettings, saveSettings } from './workspace-store.js'
+import { createToolExecutor, TOOL_DEFS } from './assistant-tools.js'
+import { runChatTurn, resolveRoute, resolveSelectedRoute, resolveModelOption, listModelOptions, buildSystemPrompt, directWikiTools, toolLabel } from './assistant.js'
+import { createAgentAssistant } from './agent-assistant.js'
+import { applySqlOp } from './shared/workbench-state.js'
+
 export const name = 'yh-olap-workstation'
-export const inject = ['webServer', 'tools']
+export const inject = ['webServer']
 
 const HOME = homedir()
 const ACCOUNTS_PATH = HOME + '/.config/yh_bigdata/accounts.json'
@@ -22,18 +27,15 @@ const BASE_OLAP = 'https://prokongbigdata.yonghui.cn/yh-olap-web'
 const MAGPIE_BASE = 'https://prokongbigdata.yonghui.cn/yh-magpie-bridge-manager'
 const TTL_MS = 6 * 3600 * 1000
 
-// ===== WORKSTATION: 工作区常量 =====
-// 默认 ~/.yh-olap/workspace；测试可用 YH_OLAP_WORKSPACE_ROOT 注入隔离目录（文件格式不变）。
-const WORKSPACE_ROOT = process.env.YH_OLAP_WORKSPACE_ROOT || join(HOME, '.yh-olap', 'workspace')
-
 let jsidCache = ''
 let orgCache = ''
 let accountCache = ''
 let accountsCache = null
-const panelQueues = new Map()
-const panelStates = new Map()
-let cmdSeq = 0
 let paramIdSeq = 0
+// 助手运行时：每个工作台同时只允许一个 turn；存最近一次模型状态。
+const activeChats = new Map()
+const modelStatus = { ok: null, error: null }
+const PLUGIN_SESSION_ID = 'dsh-yh-olap-workbench-' + Math.random().toString(36).slice(2, 10)
 
 async function readJson(path, fallback) {
   try {
@@ -43,7 +45,8 @@ async function readJson(path, fallback) {
 }
 async function writeJson(path, obj) {
   await mkdir(dirname(path), { recursive: true })
-  await writeFile(path, JSON.stringify(obj, null, 2), 'utf8')
+  await writeFile(path, JSON.stringify(obj, null, 2), { encoding: 'utf8', mode: 0o600 })
+  try { await chmod(path, 0o600) } catch (e) { /* best effort */ }
 }
 
 async function loginAccount(acc) {
@@ -175,13 +178,17 @@ function runSqlBody(payload) {
 }
 
 // ---- curl 执行 ----
-function curlRun(argv, bodyStdin, timeoutSec) {
+function curlRun(argv, bodyStdin, timeoutSec, signal) {
   return new Promise((resolve) => {
+    if (signal && signal.aborted) { resolve({ exitCode: -1, out: Buffer.alloc(0), err: 'aborted', aborted: true }); return }
     const child = spawn('curl', argv)
     let out = Buffer.alloc(0)
     let err = ''
     let settled = false
-    const done = (res) => { if (!settled) { settled = true; resolve(res) } }
+    let onAbort = null
+    const done = (res) => { if (!settled) { settled = true; if (onAbort && signal) signal.removeEventListener('abort', onAbort); resolve(res) } }
+    onAbort = signal ? () => { try { child.kill('SIGKILL') } catch (e) { /* ignore */ } done({ exitCode: -1, out, err: 'aborted', aborted: true }) } : null
+    if (signal && onAbort) signal.addEventListener('abort', onAbort)
     const killTimer = setTimeout(() => { try { child.kill('SIGKILL') } catch {} done({ exitCode: -1, out, err: 'timeout' }) }, (timeoutSec + 10) * 1000)
     child.stdout.on('data', (c) => { out = Buffer.concat([out, c]) })
     child.stderr.on('data', (c) => { err += c.toString('utf8') })
@@ -195,7 +202,9 @@ function curlRun(argv, bodyStdin, timeoutSec) {
 
 // ---- OLAP HTTP 请求 ----
 async function req(spec) {
+  if (spec.signal && spec.signal.aborted) return { ok: false, aborted: true, error: '已取消' }
   if (spec.auth !== false) await ensureAuth()
+  if (spec.signal && spec.signal.aborted) return { ok: false, aborted: true, error: '已取消' }
   const base = spec.base || BASE_OLAP
   let url = base + spec.path
   if (spec.query) url += '?' + spec.query
@@ -210,7 +219,8 @@ async function req(spec) {
   if (spec.binary) argv.push('-D', '-')
   argv.push(url)
   const stdinData = (spec.body !== undefined && spec.body !== null) ? JSON.stringify(spec.body) : undefined
-  const r = await curlRun(argv, stdinData, spec.timeout || 180)
+  const r = await curlRun(argv, stdinData, spec.timeout || 180, spec.signal)
+  if (r.aborted) return { ok: false, aborted: true, error: '已取消' }
   if (r.exitCode !== 0) {
     return { ok: false, httpError: 'exit ' + r.exitCode + (r.err ? ' : ' + r.err.slice(0, 500) : '') }
   }
@@ -263,9 +273,11 @@ async function req(spec) {
 
 async function delay(ms) { await new Promise((r) => setTimeout(r, ms)) }
 
-async function runSqlFull(payload, timeoutSec) {
+async function runSqlFull(payload, timeoutSec, signal) {
   const sec = timeoutSec || 300
-  const sub = await req({ path: '/sql/manager/runSql', method: 'POST', body: runSqlBody(payload), timeout: 60 })
+  if (signal && signal.aborted) return { ok: false, aborted: true, error: '已取消' }
+  const sub = await req({ path: '/sql/manager/runSql', method: 'POST', body: runSqlBody(payload), timeout: 60, signal: signal })
+  if (sub.aborted) return { ok: false, aborted: true, error: '已取消' }
   if (!sub.ok) return sub
   const executeId = sub.data && sub.data.executeId
   if (!executeId) return { ok: false, error: 'no executeId in runSql response' }
@@ -273,12 +285,18 @@ async function runSqlFull(payload, timeoutSec) {
   let state = { finish: 'run' }
   let logText = ''
   let lastErr = ''
+  const abortKill = async function () {
+    try { await req({ path: '/cluster/manager/killJob', method: 'POST', body: { requestId: executeId, engine: payload.engine, dsId: payload.dsId }, timeout: 10 }) } catch (e) { /* ignore */ }
+  }
   while (Date.now() < deadline) {
-    const st = await req({ path: '/sql/manager/checkState', method: 'POST', body: { requestId: executeId }, timeout: 30 })
+    if (signal && signal.aborted) { abortKill(); return { ok: false, executeId, aborted: true, error: '已取消', finish: 'cancel' } }
+    const st = await req({ path: '/sql/manager/checkState', method: 'POST', body: { requestId: executeId }, timeout: 30, signal: signal })
+    if (st.aborted) { abortKill(); return { ok: false, executeId, aborted: true, error: '已取消', finish: 'cancel' } }
     if (!st.ok) { lastErr = st.error || 'checkState failed'; break }
     const d = st.data || {}
     state = d
-    const lg = await req({ path: '/sql/manager/getLogResult', method: 'POST', body: { requestId: executeId }, timeout: 30 })
+    const lg = await req({ path: '/sql/manager/getLogResult', method: 'POST', body: { requestId: executeId }, timeout: 30, signal: signal })
+    if (lg.aborted) { abortKill(); return { ok: false, executeId, aborted: true, error: '已取消', finish: 'cancel' } }
     if (lg.ok && lg.data) logText = (lg.data.data !== undefined ? lg.data.data : '') || ''
     if (d.finish === 'ok' || d.finish === 'error') break
     await delay(1500)
@@ -288,7 +306,9 @@ async function runSqlFull(payload, timeoutSec) {
     // getSqlResult 在 finish=ok 后可能 isReady 仍是 'run'，结果未就绪返回空；轮询直到 ready 或超时
     const rDeadline = Date.now() + 12000
     while (Date.now() < rDeadline) {
-      const r = await req({ path: '/sql/manager/getSqlResult', method: 'POST', body: { requestId: executeId, pageNo: 1, pageSize: 200 }, timeout: 60 })
+      if (signal && signal.aborted) return { ok: false, executeId, aborted: true, error: '已取消', finish: 'cancel' }
+      const r = await req({ path: '/sql/manager/getSqlResult', method: 'POST', body: { requestId: executeId, pageNo: 1, pageSize: 200 }, timeout: 60, signal: signal })
+      if (r.aborted) return { ok: false, executeId, aborted: true, error: '已取消', finish: 'cancel' }
       if (r.ok && r.data && (r.data.isReady === 'ok' || (r.data.list && r.data.list.length))) { result = r.data; break }
       if (!r.ok) { lastErr = r.error || 'getSqlResult failed'; break }
       await delay(1500)
@@ -403,440 +423,421 @@ const handles = {
   'olap.download.refresh': async (args) => req({ path: '/download/refresh', method: 'POST', body: { downloadId: args.downloadId }, timeout: 30 }),
 }
 
-const queues = {
-  'olap.panel.register': async (args) => {
-    const sid = args.sessionId
-    if (!panelQueues.has(sid)) panelQueues.set(sid, [])
-    return { ok: true, sessionId: sid }
-  },
-  'olap.panel.state': async (args) => {
-    // 记录「最近一次心跳」的时间戳：面板关掉后会停止上传，lastState 依据时间窗判定在线/离线，
-    // 避免模型继续往已关闭（幽灵）面板写命令。
-    panelStates.set(args.sessionId, { state: args.state, updatedAt: Date.now() })
-    return { ok: true }
-  },
-  'olap.panel.offline': async (args) => {
-    // 面板卸载/页面关闭时主动上报：清掉在线状态与待消费命令，模型 write 立即得到「不在线」。
-    const sid = args.sessionId
-    panelStates.delete(sid)
-    panelQueues.delete(sid)
-    return { ok: true }
-  },
-  'olap.panel.poll': async (args) => {
-    const sid = args.sessionId
-    const list = panelQueues.get(sid) || []
-    panelQueues.set(sid, [])
-    return { ok: true, commands: list }
-  },
-  // ===== WORKSTATION: OLAP 模式状态只读（客户端 chip 轮询用；状态存内存不落日志）=====
-  'olap.mode.get': async (args) => {
-    const sid = String(args && args.sessionId || '')
-    return { ok: true, active: sid ? getOlapModeBySid(sid) : false }
-  },
-}
-// ===== WORKSTATION: workspace 多文件持久化 =====
-function wsSafeFile(name) {
-  // 只允许普通文件名：去掉路径分隔符/目录穿越
-  const s = String(name || '').replace(/[\\/]/g, '_').replace(/\.\.+/g, '').trim()
-  return s || 'unnamed'
-}
-function wsExt(kind) {
-  if (kind === 'sql') return '.sql'
-  if (kind === 'params') return '.json'
-  return '.txt'
-}
-// 工作区按会话隔离：sessionId 传了就落到 ~/.yh-olap/workspace/<sessionId>/{sql,params}/，
-// 不传则用全局旧目录（兼容）。sessionId 会清洗成安全目录名。
-function wsDir(sid, kind) {
-  const sub = kind === 'params' ? 'params' : 'sql'
-  if (sid) {
-    const s = String(sid).replace(/[^a-zA-Z0-9._-]/g, '')
-    if (s) return join(WORKSPACE_ROOT, s, sub)
-  }
-  return join(WORKSPACE_ROOT, sub)
-}
-
+// ===== 工作区持久化（单工作区 default；旧 per-session 目录首次打开时自动迁移最近一份）=====
 const wsHandlers = {
-  // ── 工作区：多文件（sql/params 两类，互不覆盖）；按 sessionId 隔离 ──
   'ws.workspace.list': async (args) => {
-    const out = { ok: true, root: WORKSPACE_ROOT, sql: [], params: [] }
-    const kinds = { sql: 'sql', params: 'params' }
-    for (const key of Object.keys(kinds)) {
-      const dir = wsDir(args && args.sessionId, key)
+    const wid = safeWorkbenchId(args && (args.workbenchId || args.sessionId))
+    await ensureWorkbench(wid)
+    return listWorkspace(wid)
+  },
+  'ws.workspace.save': async (args) => saveWorkspace(safeWorkbenchId(args && (args.workbenchId || args.sessionId)), args.kind, args.name, args.content),
+  'ws.workspace.read': async (args) => readWorkspace(safeWorkbenchId(args && (args.workbenchId || args.sessionId)), args.kind, args.name),
+  'ws.workspace.remove': async (args) => removeWorkspace(safeWorkbenchId(args && (args.workbenchId || args.sessionId)), args.kind, args.name),
+}
+
+// ===== 助手对话：历史 / 清空 / 状态 =====
+let hostCtx = null
+let agentAssistant = null
+// 默认走隐藏 DSH Agent；只有显式 classic 才回退插件自有循环（便于线上热回退）。
+const ASSISTANT_RUNTIME = String(process.env.YH_OLAP_ASSISTANT_RUNTIME || 'agent').toLowerCase()
+function agentAssistantActive() {
+  if (!agentAssistant || ASSISTANT_RUNTIME === 'classic') return false
+  try { return !!hostCtx.get('agents') && !!hostCtx.get('sessionPersistence') } catch (e) { return false }
+}
+function assistantTabId(body) {
+  const raw = body && body.tabId !== undefined ? body.tabId : (body && body.state ? body.state.activeTab : undefined)
+  return raw === undefined || raw === null ? 'active' : String(raw)
+}
+// 模型目录缓存：避免每次打开助手都遍历全部 provider；显式 refresh 可绕过。
+let modelCatalogCache = { at: 0, value: null }
+async function modelCatalog(force) {
+  if (!force && modelCatalogCache.value && Date.now() - modelCatalogCache.at < 60000) return modelCatalogCache.value
+  const value = await listModelOptions(hostCtx)
+  modelCatalogCache = { at: Date.now(), value: value }
+  return value
+}
+const chatHandlers = {
+  'chat.bootstrap': async (args) => {
+    const wid = safeWorkbenchId(args && (args.workbenchId || args.sessionId))
+    const settings = await loadSettings(wid)
+    const route = hostCtx ? await resolveSelectedRoute(hostCtx, settings.model) : null
+    const def = hostCtx ? resolveRoute(hostCtx) : null
+    let messages = []
+    let runtime = 'classic'
+    if (agentAssistantActive()) {
       try {
-        const ents = await readdir(dir, { withFileTypes: true })
-        const rows = []
-        for (const en of ents) {
-          if (!en.isFile()) continue
-          if (!en.name.endsWith(wsExt(key))) continue
-          const name = en.name.slice(0, en.name.length - wsExt(key).length)
-          let mtime = 0
-          try { mtime = (await stat(join(dir, en.name))).mtimeMs || 0 } catch (e) { /* ignore */ }
-          const row = { name: name, mtime: mtime }
-          // ===== WORKSTATION: SQL 项带标签名（文件名是纯 id，__name 存 params 目录的同名 .json 里）=====
-          if (key === 'sql') {
-            try {
-              const pDir = wsDir(args && args.sessionId, 'params')
-              const p = JSON.parse(await readFile(join(pDir, name + '.json'), 'utf8'))
-              if (p && p.__name) row.displayName = String(p.__name)
-            } catch (e) { /* 无 params 或未解析 */ }
-          }
-          rows.push(row)
-        }
-        rows.sort((a, b) => b.mtime - a.mtime)
-        out[kinds[key]] = rows
-      } catch (e) { out[kinds[key]] = [] }
+        const boot = await agentAssistant.bootstrap(wid, assistantTabId(args))
+        messages = boot && Array.isArray(boot.messages) ? boot.messages : []
+        runtime = 'agent'
+      } catch (e) {
+        return { ok: false, error: 'DSH Agent 会话初始化失败：' + String((e && e.message) || e).slice(0, 300) }
+      }
+    } else {
+      messages = await loadChat(wid)
     }
-    return out
-  },
-  'ws.workspace.save': async (args) => {
-    const kind = args.kind
-    if (kind !== 'sql' && kind !== 'params') return { ok: false, error: 'bad kind' }
-    const name = wsSafeFile(args.name)
-    const dir = wsDir(args.sessionId, kind)
-    await mkdir(dir, { recursive: true })
-    let content = args.content == null ? '' : String(args.content)
-    if (kind === 'params') {
-      try { content = JSON.stringify(JSON.parse(content), null, 2) } catch (e) { /* keep as-is */ }
+    return {
+      runtime: runtime,
+      ok: true,
+      messages: messages,
+      model: route ? route.label : null,
+      modelSelection: settings.model || null,
+      defaultModel: def ? { provider: def.provider, model: def.model, label: def.label } : null,
+      modelOk: modelStatus.ok,
+      modelError: modelStatus.error,
     }
-    await writeFile(join(dir, name + wsExt(kind)), content, 'utf8')
-    return { ok: true, name: name, kind: kind }
   },
-  'ws.workspace.read': async (args) => {
-    const kind = args.kind
-    if (kind !== 'sql' && kind !== 'params') return { ok: false, error: 'bad kind' }
-    const name = wsSafeFile(args.name)
-    const dir = wsDir(args.sessionId, kind)
-    try {
-      const content = await readFile(join(dir, name + wsExt(kind)), 'utf8')
-      return { ok: true, name: name, kind: kind, content: content }
-    } catch (e) { return { ok: false, error: 'not found' } }
+  'chat.models': async (args) => {
+    const wid = safeWorkbenchId(args && (args.workbenchId || args.sessionId))
+    if (!hostCtx) return { ok: false, error: 'host 未就绪' }
+    const settings = await loadSettings(wid)
+    const catalog = await modelCatalog(!!(args && args.refresh))
+    const def = resolveRoute(hostCtx)
+    let selected = null
+    if (settings.model && settings.model.provider && settings.model.model) {
+      const route = await resolveModelOption(hostCtx, settings.model)
+      selected = route
+        ? { provider: route.provider, model: route.model, label: route.label, valid: true }
+        : { provider: String(settings.model.provider), model: String(settings.model.model), label: String(settings.model.model), valid: false }
+    }
+    return {
+      ok: true,
+      providers: catalog.providers,
+      models: catalog.models,
+      selected: selected,
+      defaultModel: def ? { provider: def.provider, model: def.model, label: def.label } : null,
+    }
   },
-  'ws.workspace.remove': async (args) => {
-    const kind = args.kind
-    if (kind !== 'sql' && kind !== 'params') return { ok: false, error: 'bad kind' }
-    const name = wsSafeFile(args.name)
-    const dir = wsDir(args.sessionId, kind)
-    try { await rm(join(dir, name + wsExt(kind))); return { ok: true } } catch (e) { return { ok: false, error: String(e && e.message) } }
+  'chat.selectModel': async (args) => {
+    const wid = safeWorkbenchId(args && (args.workbenchId || args.sessionId))
+    if (!hostCtx) return { ok: false, error: 'host 未就绪' }
+    if (activeChats.has(wid)) return { ok: false, error: '助手回复中，先停止或等本轮结束再切换模型' }
+    const sel = args && args.provider && args.model ? { provider: String(args.provider), model: String(args.model) } : null
+    if (!sel) return { ok: false, error: '缺少 provider/model' }
+    const route = await resolveModelOption(hostCtx, sel)
+    if (!route) return { ok: false, error: '模型不可用：' + sel.provider + '/' + sel.model }
+    await saveSettings(wid, { model: { provider: route.provider, model: route.model } })
+    modelStatus.ok = null
+    modelStatus.error = null
+    return { ok: true, model: { provider: route.provider, model: route.model, label: route.label } }
+  },
+  'chat.resetModel': async (args) => {
+    const wid = safeWorkbenchId(args && (args.workbenchId || args.sessionId))
+    if (activeChats.has(wid)) return { ok: false, error: '助手回复中，先停止再切换模型' }
+    await saveSettings(wid, { model: null })
+    modelStatus.ok = null
+    modelStatus.error = null
+    const def = hostCtx ? resolveRoute(hostCtx) : null
+    return { ok: true, model: def ? { provider: def.provider, model: def.model, label: def.label } : null }
+  },
+  'chat.dropTab': async (args) => {
+    const wid = safeWorkbenchId(args && (args.workbenchId || args.sessionId))
+    const tabId = assistantTabId(args)
+    if (agentAssistantActive()) {
+      try { await agentAssistant.dropTab(wid, tabId) } catch (e) { return { ok: false, error: String((e && e.message) || e).slice(0, 300) } }
+    }
+    return { ok: true }
+  },
+  'chat.clear': async (args) => {
+    const wid = safeWorkbenchId(args && (args.workbenchId || args.sessionId))
+    if (agentAssistantActive()) {
+      try { await agentAssistant.clear(wid, assistantTabId(args)) } catch (e) { return { ok: false, error: String((e && e.message) || e).slice(0, 300) } }
+      return { ok: true }
+    }
+    await saveChat(wid, [])
+    return { ok: true }
   },
 }
 
-const allHandlers = Object.assign({}, handles, queues, wsHandlers)
+const allHandlers = Object.assign({}, handles, wsHandlers, chatHandlers)
 
-function clean(obj) {
-  const out = {}
-  for (const k of Object.keys(obj)) {
-    if (obj[k] !== undefined) out[k] = obj[k]
-  }
-  return out
-}
-function enqueue(sessionId, command) {
-  const sid = sessionId || ''
-  const item = Object.assign({ id: 'c' + (++cmdSeq), ts: Date.now() }, clean(command))
-  if (!panelQueues.has(sid)) panelQueues.set(sid, [])
-  panelQueues.get(sid).push(item)
-  return item
-}
-function lastState(sessionId) {
-  // 面板在线 = 最近 6s 内上传过状态（客户端 1.5s 常驻心跳 + 300ms 变化上传）。
-  // 超时视为面板已关闭/切走，返回 null，防止模型往幽灵面板写命令。
-  const rec = panelStates.get(sessionId)
-  if (!rec) return null
-  if (!(Date.now() - rec.updatedAt <= 6000)) return null
-  return rec.state
+// ===== 助手 SSE 运行时 =====
+const chatAcks = new Map() // actionId -> { resolve, timer }
+
+function sseSend(res, event) {
+  if (!res || res.writableEnded) return
+  try { res.write('data: ' + JSON.stringify(event) + '\n\n') } catch (e) { /* client gone */ }
 }
 
-const tool = {
-  name: 'olap',
-  description: '操控当前会话右侧栏中的 yh-olap 面板：写 SQL 到编辑器（含指定标签页/光标选定行）、运行、停止、读面板状态。OLAP 面板是右侧栏工具，按会话隔离：从右侧栏「+」或引导页的「OLAP 查询」卡片打开（/olap 模式会自动打开）；write 前需面板在线（先 olap state 确认）。',
-  parameters: {
-    // ===== WORKSTATION: 标准 JSON Schema（顶层 type:'object' + properties + required）。
-    // 原简写映射格式（属性直接平铺）在 commandcode 等第三方模型通道上未被框架转成
-    // 标准函数 schema，模型网关报 "Invalid schema ... got 'type: null'"；
-    // 与其它可用模型工具（如 wiki_*）的参数格式对齐。=====
-    type: 'object',
-    properties: {
-      action: { type: 'string', enum: ['write', 'run', 'stop', 'state', 'refresh'], description: '要执行的操作' },
-      sessionId: { type: 'string', description: '目标会话 id；缺省用当前会话' },
-      tabId: { type: 'number', description: '标签页序号（从 1 开始）；缺省用活动标签' },
-      sql: { type: 'string', description: 'SQL 文本（write/run 时用）' },
-      engine: { type: 'string', description: '引擎类型：1=hive 2=impala 3=clickhouse 4=doris' },
-      dsId: { type: 'number', description: '数据源 id（引擎对应的数据源）' },
-      params: { type: 'array', items: { type: 'object', properties: { id: { type: 'number' }, key: { type: 'string' }, type: { type: 'number' }, value: { type: 'string' } } }, description: 'SQL ${} 参数数组 [{id,key,type,value}]' },
-      // ===== WORKSTATION: additionalProperties 只能是布尔 —— 对象型写法不被 DSH 0.1.7 的
-      // assertSupportedJsonSchema 接受（DSH_TOOLS_MODE=ptc 时会让整个参数 schema 退化成
-      // unknown；0.2.1 起 `both` 模式已被删除，只有 native/ptc）。这里键值都是字符串，改由
-      // description 说明。=====
-      executeConfigs: { type: 'object', additionalProperties: true, description: 'Session 参数（hive 虚拟参数）对象 {key:value}，键与值都是字符串；不传则继承面板该标签上已勾选的 Session 参数' },
-      lines: { type: 'array', items: { type: 'number' }, description: '只运行光标选定的行 [startLine, endLine]（1-based，闭区间）' },
-      newTab: { type: 'boolean', description: 'write 时 true 表示新建一个标签并写入（自动激活），不覆盖现有标签' },
-      timeoutSec: { type: 'number', description: 'run 等待超时秒数，默认 300' },
-    },
-    required: ['action'],
-  },
-  output: {
-    schema: { type: 'object', properties: { ok: { type: 'boolean' }, message: { type: 'string' }, data: { type: 'object', additionalProperties: true } }, additionalProperties: true },
-    render: (args, value) => [{ type: 'text', text: value.summary || JSON.stringify(value) }],
-  },
-  async execute(args, exec) {
-    const currentSid = exec && exec.agent ? exec.agent.id : undefined
-    const sid = args.sessionId || currentSid
-    if (!sid) return { ok: false, error: 'no sessionId and no current agent session' }
-    const auth = await ensureAuth()
-    if (!auth.ok) return { ok: false, error: auth.error || 'auth failed' }
-
-    if (args.action === 'refresh') {
-      const r = await ensureAuth()
-      return { ok: true, summary: 'auth: ' + (jsidCache ? 'ok' : 'fail'), data: { username: accountCache, org: orgCache } }
-    }
-    if (args.action === 'state') {
-      const st = lastState(sid)
-      const data = st || { tabs: [], activeTab: 0 }
-      let summary
-      if (!st) {
-        summary = 'panel not online in that session (no heartbeat); open the OLAP panel from the right sidebar "+" → "OLAP 查询" first'
-      } else if (args.tabId) {
-        const t = st.tabs.find(function (x) { return x.id === args.tabId })
-        if (!t) {
-          summary = 'no tab#' + args.tabId + '; existing tabs: ' + st.tabs.map(function (x) { return x.id }).join(',')
-        } else {
-          let sqlShow = t.sql || ''
-          let lineNote = ''
-          // ===== WORKSTATION: state 支持 lines 区间读取（配合「引用选中 SQL」行区间块）。
-          // 用户右键引用 @olapN:L3-10 后，模型 state {tabId, lines:[3,10]} 精确读该段。=====
-          if (args.lines && Array.isArray(args.lines) && args.lines.length === 2) {
-            const arr = (t.sql || '').split('\n')
-            const ls = Math.max(1, args.lines[0]), le = Math.min(arr.length, args.lines[1])
-            sqlShow = arr.slice(ls - 1, le).join('\n')
-            lineNote = ' lines=' + ls + '-' + le
-          }
-          summary = 'tab#' + t.id + ' ' + (t.name || '') + (t.id === st.activeTab ? '(active)' : '') + ' engine=' + t.engine + (t.running ? ' RUNNING' : '') + ' finish=' + (t.finish || '') + lineNote + sessNote(t) + '\nsql=' + JSON.stringify(sqlShow)
-        }
-      } else {
-        summary = 'tabs=' + st.tabs.length + ' active=' + st.activeTab + ' account=' + (st.currentAccount || '') + '\n' + st.tabs.map(function (t) {
-          return '  #' + t.id + ' ' + (t.name || '') + (t.id === st.activeTab ? '(active)' : '') + ' engine=' + t.engine + (t.running ? ' RUNNING' : '') + (t.finish ? ' finish=' + t.finish : '') + sessNote(t) + '\n    sql=' + JSON.stringify((t.sql || '').slice(0, 300))
-        }).join('\n')
-      }
-      return { ok: true, summary, data }
-    }
-    if (args.action === 'write') {
-      // ===== WORKSTATION: 入队前检测面板是否在线（最近 6s 内上传过状态）。
-      // 面板不在线（未打开/切走/刚刷新未挂载）时，write 命令会滞留队列无人消费，
-      // 模型却收到 queued 误报"已填入"——返回明确错误让模型先让用户打开面板。
-      // 注意 panelStates 无记录/已超时 ≠ 一定不在线（挂载早期），但保守提示比假阳性好。=====
-      const last = lastState(sid)
-      if (!last) {
-        return { ok: false, error: 'OLAP 面板不在线（该会话未检测到打开的面板）。请在右侧栏打开 OLAP 工具（右侧栏 + → OLAP 查询）后重新 write。' }
-      }
-      const targetTab = args.tabId
-        ? last.tabs.find(function (t) { return t.id === args.tabId })
-        : (last.tabs.find(function (t) { return t.id === last.activeTab }) || (last.tabs && last.tabs[0]))
-      if (!targetTab && !args.newTab) {
-        return { ok: false, error: '面板在线但找不到目标标签（tabs=' + (last.tabs || []).length + '）。请用 olap state 确认标签 id 后带 tabId 重试，或 newTab:true 新建。' }
-      }
-      const item = enqueue(sid, { type: 'write', tabId: args.tabId, sql: args.sql, lines: args.lines, newTab: !!args.newTab })
-      // 目标标签名（供模型向用户确认写到了哪个标签）
-      const tabName = targetTab ? (targetTab.name || ('Tab' + targetTab.id)) : ''
-      return { ok: true, summary: 'write 命令已入队，目标=' + (args.newTab ? '新建标签' : ('标签#' + (targetTab ? targetTab.id : '?'))) + (tabName ? '（' + tabName + '）' : '') + '，面板在线，约 1~2 秒内上屏。**注意：入队≠已上屏，请随后用 olap state 确认 SQL 已写入编辑器，若未写入请告知用户刷新面板。**', data: { commandId: item.id, ...(targetTab ? { targetTabId: targetTab.id } : {}) } }
-    }
-    if (args.action === 'run') {
-      let sqlText = args.sql
-      let engine = args.engine
-      let dsId = args.dsId
-      let params = args.params || []
-      const st = lastState(sid)
-      const tb = st && st.tabs
-        ? (args.tabId ? st.tabs.find((t) => t.id === args.tabId) : st.tabs.find((t) => t.id === st.activeTab) || st.tabs[0])
-        : undefined
-      if (tb) {
-        if (engine === undefined) engine = tb.engine
-        if (dsId === undefined) dsId = tb.dsId
-        if (!params.length && tb.params && typeof tb.params === 'object') params = tb.params
-      }
-      if (sqlText === undefined || sqlText === null || sqlText === '') {
-        if (tb) {
-          let s = tb.sql || ''
-          if (args.lines && args.lines.length === 2) {
-            const linesArr = s.split('\n')
-            s = linesArr.slice(args.lines[0] - 1, args.lines[1]).join('\n')
-          }
-          sqlText = s
-        }
-        if (!sqlText) return { ok: false, error: 'no sql provided and no panel state for ' + sid }
-      }
-      if (engine === undefined) engine = '2'
-      if (dsId === undefined) dsId = 2
-      // Session 参数：显式传入优先；否则继承面板标签上勾选的 Session 参数（与 engine/dsId/params 一致）
-      let executeConfigs = args.executeConfigs
-      if (executeConfigs === undefined && tb && Array.isArray(tb.sessionConfigs)) executeConfigs = tb.sessionConfigs
-      const payload = { sql: sqlText, engine, dsId, params, executeConfigs }
-      const res = await runSqlFull(payload, args.timeoutSec || 300)
-      if (res.ok && res.finish === 'ok') {
-        enqueue(sid, { type: 'reflect', tabId: args.tabId, sql: sqlText, engine, dsId, result: res.result, log: res.log, executeId: res.executeId })
-      }
-      const cols = (res.result && res.result.columnNameList) || []
-      const rows = (res.result && res.result.list) || []
-      const total = (res.result && res.result.total !== undefined) ? res.result.total : rows.length
-      const errTxt = res.error || res.errMsg || ''
-      const summary = 'executeId=' + (res.executeId || '') + ' finish=' + (res.finish || '') + (errTxt ? ' err=' + errTxt : '') + (res.finish === 'ok' ? (' columns=' + cols.length + ' rows(preview)=' + rows.length + ' total=' + total) : '')
-      return { ok: !!(res.ok && res.finish === 'ok'), summary, data: { executeId: res.executeId || '', finish: res.finish || '', errMsg: errTxt, columns: cols, rows: rows.slice(0, 200), total: total, log: res.log || '' } }
-    }
-    if (args.action === 'stop') {
-      const item = enqueue(sid, { type: 'stop', tabId: args.tabId })
-      return { ok: true, summary: 'queued stop to ' + sid + (args.tabId ? ' tab ' + args.tabId : ' active tab'), data: { commandId: item.id } }
-    }
-    return { ok: false, error: 'unknown action ' + args.action }
-  },
+/** 发一个 action 并等客户端 ack（15s；客户端主线程繁忙/后台标签页可能较慢）。 */
+function askClient(res, workbenchId, action, timeoutMs) {
+  const id = 'act-' + randomUUID()
+  return new Promise(function (resolve) {
+    const timer = setTimeout(function () {
+      chatAcks.delete(id)
+      resolve({ ok: false, error: '客户端确认超时' })
+    }, timeoutMs || 15000)
+    chatAcks.set(id, {
+      resolve: function (v) { clearTimeout(timer); chatAcks.delete(id); resolve(v || { ok: false }) },
+      timer: timer,
+    })
+    sseSend(res, { type: 'action', id: id, workbenchId: workbenchId, action: action })
+  })
 }
 
-// ===== OLAP 模式（/olap 命令 + 常驻指引，仿 dsh plan-mode）=====
-const OLAP_MODE_GUIDE = [
-  '[OLAP 模式] 用户正在操作 yh-olap 右侧栏工具，以下行为在本次对话中持续有效：',
-  '1. 面板位置：OLAP 是右侧栏工具（从右侧栏「+」或引导页的「OLAP 查询」卡片打开，/olap 模式会自动打开），面板按会话隔离。操作前先调用 olap state 看当前会话面板状态（所有标签的 SQL/引擎/数据源/运行状态）；state 报面板不在线时，提示用户在右侧栏「+」→ OLAP 查询打开面板。',
-  '2. 写 SQL 前先查 llm-wiki：wiki_list（看全貌）→ wiki_search（指标/字段/表名）→ wiki_get 读命中的表（字段清单）与口径/示例（唯一来源表），并留意自动附带的坑点。不命中先探查（DESCRIBE + 抽样），表用 wiki_create(type: Table)、坑点用 wiki_create(type: Pitfall) 记录；新建/修改口径先给用户确认，确认后带 confirmed 写入。',
-  '3. 引擎选择：探查/预览/小表默认 impala engine=2（快，但不支持 DDL）；大表 join/ETL/DDL 用 hive engine=1（impala 不支持 DDL，一律 hive）；超大聚合用 clickhouse engine=3；其他用 doris engine=4。',
-  '4. SQL 风格：前置逗号（,field2），关键字小写，4 空格缩进，from 与表名同行，日期变量用 ${var} 占位。',
-  '5. 修改/填入 SQL：先 olap state 读取编辑器当前 SQL（含用户手动编辑的最新内容），基于它修改，再 olap.write {tabId, sql} 写回。**write 只返回"已入队"，不代表已上屏——write 后必须再次 olap state 验证目标标签的 sql 已变成你写入的内容**；若 state 仍显示旧值/为空，说明面板未同步（未打开/刚刷新/会话错位），应告知用户在右侧栏打开 OLAP 工具（右侧栏 + → OLAP 查询）或刷新后重试，绝不能谎报"已填入"。只按要求修改，不主动运行。',
-  '6. 新建需求：先 olap state 判断活动标签是否已有代码；有代码则 olap.write {newTab:true, sql} 新建标签，不覆盖现有。新建后同样要 state 验证新标签已出现且 SQL 已写入。',
-  '7. 多标签/片段引用：olap state 返回每个标签的 #id/SQL/引擎/状态；olap state/write/run/stop 都支持 tabId（从 1 开始）指定要读取、编辑、运行的标签，缺省用活动标签。用户消息里的 @olapN 或 @TabN（N 为标签 id，如 @olap3/@Tab3=标签 #3）表示引用面板标签 #N；**带行区间的 @olapN:Lx-y（如 @olap3:L3-10）表示用户指定了该标签的第 x~y 行**——需要读取该片段内容时用 olap state {tabId:N, lines:[x,y]}（返回仅该区间的 SQL）；需要修改该片段用 olap.write {tabId, lines, sql}（按行替换）。',
-  '8. 运行：只有用户要求运行/看结果时才 olap run（不传 sql 跑指定/活动标签；engine/dsId 自动继承面板，缺省 impala engine=2 dsId=2、hive engine=1；hive 的 Session 参数/虚拟参数同样继承面板该标签已勾选的项，也可用 executeConfigs 显式传 {key:value}）。**若 run 前刚 write 过，先 state 确认 SQL 已在编辑器再 run**（避免跑到旧内容）。',
-  '9. 安全与样本：先 LIMIT/小样本预览再跑全量；DROP/DELETE/TRUNCATE、INSERT 覆盖等写操作先向用户说明影响并确认后再执行。',
-  '10. 本模式只做 SQL 编辑与执行：除非用户明确要求分析/解读，禁止对查询数据做主动分析、总结或建议；run 结果按需汇报 columns/rows/total/executeId 即可。',
-  '11. 历史/下载/工单等操作也通过 olap 工具完成。',
-].join('\n')
-
-// ===== WORKSTATION: OLAP 模式状态存内存（不 append session 事件）。
-// 原实现 session.append('olap/mode') 会把自定义事件持久化进会话日志，但框架的
-// session-persistence 读取校验只认 KNOWN_SESSION_EVENT_TYPES，不认 'olap/mode'，
-// 导致所有含该事件的历史会话加载报 SessionFormatUnsupportedError（用户实测
-// "历史会话载入经常报错"）。append API 也无法标记 ignorable → 改为内存 Map
-// 存 sid→mode，不污染日志。重启后模式默认关闭（用户重新 /olap 开启即可）。
-const olapModeBySid = new Map() // sessionId 字符串 → boolean
-function getOlapModeBySid(sid) { return olapModeBySid.get(sid) === true }
-function setOlapModeMem(sid, active) {
-  if (active) olapModeBySid.set(sid, true)
-  else olapModeBySid.delete(sid)
-}
-function getOlapMode(session) { return !!session && getOlapModeBySid(session.id) }
-function foldOlapMode(session) {
-  return !!session && getOlapModeBySid(session.id)
-}
-function hasOpenTurn(events) {
-  let open = false
-  for (const ev of events) {
-    if (ev.type === 'turn/start') open = true
-    else if (ev.type === 'turn/end') open = false
-  }
-  return open
-}
-/** 内联构造 user 消息（避免静态 bundle 环境 import @deepseek-ai 失败）。 */
-function inlineUserMessage(text) {
-  return {
-    id: 'yh_olap_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10),
-    role: 'user',
-    content: [{ type: 'text', text: text }],
-    source: { kind: 'user' },
-  }
-}
-function setOlapMode(agent, active, pendingIntents) {
-  const session = agent.session
-  const pending = pendingIntents.get(session)
-  const target = pending ? pending.active : getOlapModeBySid(session.id)
-  if (active === target) return 'noop'
-  if (hasOpenTurn(session.snapshotEvents())) {
-    pendingIntents.set(session, { active })
-    return getOlapModeBySid(session.id) === active ? 'cancelled' : 'queued'
-  }
-  if (active === getOlapModeBySid(session.id)) {
-    pendingIntents.delete(session)
-    return 'cancelled'
-  }
-  setOlapModeMem(session.id, active)
-  pendingIntents.delete(session)
-  return 'committed'
-}
-function registerOlapMode(ctx, disposers) {
-  const pendingIntents = new WeakMap()
+async function executeWikiTool(ctx, name, args, signal) {
+  const tools = ctx && typeof ctx.get === 'function' ? ctx.get('tools') : null
+  if (!tools || typeof tools.execute !== 'function') return { ok: false, error: '知识库工具不可用' }
+  const id = 'yh-olap:' + randomUUID()
+  let batch
   try {
-    const offPre = ctx.on('agent/pre-step', async ({ agent, signal }, next) => {
-      const decision = await next()
-      const pending = pendingIntents.get(agent.session)
-      if (decision.kind === 'reject' || signal.aborted || pending === undefined) return decision
-      try {
-        if (pending.active !== foldOlapMode(agent.session)) {
-          setOlapModeMem(agent.session.id, pending.active)
-        }
-        pendingIntents.delete(agent.session)
-      } catch (error) {
-        ctx.logger && ctx.logger.warn('yh-olap: set olap mode failed: %o', error)
-      }
-      return decision
-    })
-    if (offPre) disposers.push(offPre)
-    ctx.inject(['systemPrompt'], (sub) => {
-      const off = sub.systemPrompt.section({
-        name: 'olap:policy',
-        order: 50,
-        text: (context) => {
-          if (context.agent === undefined) return ''
-          return foldOlapMode(context.agent.session) ? OLAP_MODE_GUIDE : ''
-        },
-      })
-      if (off) disposers.push(off)
-    })
-    ctx.inject(['commands'], (sub) => {
-      const off = sub.commands.register({
-        name: 'olap',
-        description: '进入/退出 OLAP 模式：激活后聊天输入框出现 OLAP 标签，期间指令都按操作 yh-olap 面板处理',
-        input: { hint: '[off|第一条消息]' },
-        handler: async ({ agent, rawInput }) => {
-          const message = rawInput.trim()
-          const leaving = message === 'off'
-          setOlapMode(agent, !leaving, pendingIntents)
-          if (!leaving && message !== '') {
-            // 仿 /plan：/olap <内容> 进入模式的同时把内容注入对话，
-            // 空会话也能"一起发送"并触发正常渲染（turn 打开、hero 退出）。
-            // 优先用官方 createUserMessage；import 不可用（静态 bundle 环境）时回退内联构造。
-            let injected = false
-            try {
-              const mod = await import('@deepseek-ai/dsh-llm')
-              if (mod && typeof mod.createUserMessage === 'function') {
-                agent.steer(mod.createUserMessage({
-                  content: [{ type: 'text', text: message }],
-                  source: { kind: 'user' },
-                }))
-                injected = true
-              }
-            } catch (e) { /* fall through to inline */ }
-            if (!injected) {
-              try {
-                agent.steer(inlineUserMessage(message))
-              } catch (e2) {
-                ctx.logger && ctx.logger.warn('yh-olap: inject /olap message failed: ' + (e2 && e2.message))
-              }
-            }
-          }
-          return {
-            kind: 'success',
-            text: leaving
-              ? '已退出 OLAP 模式。'
-              : (message ? '已进入 OLAP 模式，并按你的消息继续。' : '已进入 OLAP 模式：聊天输入框出现 OLAP 标签，期间你的指令都按操作 yh-olap 面板处理。'),
-          }
-        },
-      })
-      if (off) disposers.push(off)
-    })
+    batch = await tools.execute({ calls: [{ type: 'tool-call', id: id, name: name, arguments: JSON.stringify(args || {}) }], signal: signal })
   } catch (e) {
-    ctx.logger && ctx.logger.warn('yh-olap: olap mode init error: ' + (e && e.message))
+    return { ok: false, error: String((e && e.message) || e) }
   }
+  const entry = batch && Array.isArray(batch.results) ? batch.results.find(function (r) { return r && r.callId === id }) : null
+  const result = entry && entry.result
+  if (!result) return { ok: false, error: '知识库工具无返回' }
+  if (result.isError) return { ok: false, error: String((result.error && result.error.message) || '知识库工具失败') }
+  const value = result.value
+  let text = ''
+  if (typeof value === 'string') text = value
+  else { try { text = JSON.stringify(value) } catch (e) { text = String(value) } }
+  const summary = text.length > 4000 ? text.slice(0, 4000) + '…' : text
+  return { ok: true, data: value, summary: summary }
 }
 
-// ===== WORKSTATION: RPC CORS（桌面 App / 本机 Web 的右侧栏工具跨源调用）=====
+async function runMetadata(kind, args) {
+  const a = args || {}
+  if (kind === 'datasources') return handles['olap.datasource']({})
+  if (kind === 'schemas') {
+    if (a.dsId === undefined || a.dsId === null) return { ok: false, error: 'schemas 需要 dsId' }
+    return handles['olap.schemas']({ dsId: a.dsId, engine: a.engine || '2' })
+  }
+  if (kind === 'tables') {
+    if (a.schemaId === undefined || a.schemaId === null) return { ok: false, error: 'tables 需要 schemaId' }
+    return handles['olap.tables']({ schemaId: a.schemaId, engine: a.engine || '2' })
+  }
+  if (kind === 'columns') {
+    if (a.schemaId === undefined || a.schemaId === null || a.tableId === undefined || a.tableId === null) return { ok: false, error: 'columns 需要 schemaId 与 tableId' }
+    return handles['olap.columns']({ schemaId: a.schemaId, tableId: a.tableId, engine: a.engine || '2' })
+  }
+  return { ok: false, error: '未知元数据 kind: ' + kind }
+}
+
+async function runChatRoute(ctx, req, res, cors, body) {
+  if (agentAssistantActive()) return runAgentChatRoute(ctx, req, res, cors, body)
+  const wid = safeWorkbenchId(body && (body.workbenchId || body.sessionId))
+  const message = String((body && body.message) || '').trim()
+  const state = body && body.state && typeof body.state === 'object' ? body.state : { tabs: [], activeTab: 0 }
+  if (!message) { replyJson(res, 400, { ok: false, error: '消息为空' }, cors); return }
+  if (message.length > 32000) { replyJson(res, 400, { ok: false, error: '消息过长（上限 32000 字符）' }, cors); return }
+  if (activeChats.has(wid)) { replyJson(res, 409, { ok: false, error: '上一条还在回复中，请稍候或先停止' }, cors); return }
+  if (!hostCtx) { replyJson(res, 500, { ok: false, error: 'host 未就绪' }, cors); return }
+  const abort = new AbortController()
+  const entry = { abort: abort, res: res }
+  activeChats.set(wid, entry)
+  // 硬上限：模型/工具异常卡住时也要释放 SSE 与并发锁（AGENTS 承诺 180s）。
+  const hardTimer = setTimeout(function () {
+    try { sseSend(res, { type: 'error', error: '本轮超过 180 秒已自动停止', code: 'TIMEOUT' }) } catch (e) { /* ignore */ }
+    try { abort.abort() } catch (e) { /* ignore */ }
+  }, 180000)
+  const clearHardTimer = function () { try { clearTimeout(hardTimer) } catch (e) { /* ignore */ } }
+  const settings = await loadSettings(wid)
+  const route = await resolveSelectedRoute(hostCtx, settings.model)
+  const sseHeaders = Object.assign({
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+    'referrer-policy': 'no-referrer',
+  }, cors || {})
+  res.writeHead(200, sseHeaders)
+  const emit = function (ev) { if (!abort.signal.aborted || ev.type === 'text' || ev.type === 'done') sseSend(res, ev) }
+  if (res && typeof res.on === 'function') res.on('close', function () { if (!res.writableEnded) { try { abort.abort() } catch (e) { /* ignore */ } } clearHardTimer() })
+  let streamedText = ''
+  const emitText = function (delta) { streamedText += delta; emit({ type: 'text', text: delta }) }
+
+  const history = await loadChat(wid)
+  const userMsg = { id: randomUUID(), role: 'user', text: message, at: new Date().toISOString() }
+  try { await saveChat(wid, history.concat([userMsg])) } catch (e) { /* ignore */ }
+  if (!route) {
+    const msg = '当前没有可用模型：请在 DeepSeek Harness 中配置默认模型后再试。'
+    sseSend(res, { type: 'error', error: msg, code: 'NO_MODEL' })
+    sseSend(res, { type: 'done', message: null, interrupted: true })
+    clearHardTimer()
+    activeChats.delete(wid)
+    try { res.end() } catch (e) { /* ignore */ }
+    return
+  }
+  emit({ type: 'start', model: route.label, provider: route.provider, modelId: route.model })
+  let assistantMsg = null
+  let failed = null
+  try {
+    const wikiDefs = directWikiTools(hostCtx)
+    const toolDefs = TOOL_DEFS.concat(wikiDefs)
+    const wikiNames = new Set(wikiDefs.map(function (d) { return d.name }))
+    const turnState = JSON.parse(JSON.stringify(state))
+    const toolExecutor = createToolExecutor({
+      getState: function () { return turnState },
+      applyAction: function (action) { return askClient(res, wid, action) },
+      runSql: function (args) {
+        return runSqlFull({ sql: args.sql, engine: args.engine, dsId: args.dsId, params: args.params, executeConfigs: args.executeConfigs }, args.timeoutSec, abort.signal)
+      },
+      metadata: function (kind, args) { return runMetadata(kind, args) },
+      signal: abort.signal,
+    })
+    const executeTool = async function (name, args, signal) {
+      if (wikiNames.has(name)) return executeWikiTool(hostCtx, name, args, signal)
+      return toolExecutor.call(name, args)
+    }
+    const result = await runChatTurn({
+      llm: hostCtx.get('llm'),
+      route: route,
+      system: buildSystemPrompt({ hasWiki: wikiDefs.length > 0, readOnly: true }),
+      toolDefs: toolDefs,
+      executeTool: executeTool,
+      signal: abort.signal,
+      emit: function (ev) { if (ev.type === 'text') emitText(ev.text || ''); else emit(ev) },
+      sessionId: PLUGIN_SESSION_ID,
+      history: history,
+      state: turnState,
+      message: message,
+    })
+    modelStatus.ok = true
+    modelStatus.error = null
+    assistantMsg = { id: randomUUID(), role: 'assistant', text: result.text, tools: result.toolSummaries, at: new Date().toISOString() }
+  } catch (err) {
+    const aborted = abort.signal.aborted || (err && err.code === 'ABORTED')
+    if (!aborted) {
+      modelStatus.ok = false
+      modelStatus.error = String((err && err.message) || err).slice(0, 500)
+    }
+    if (streamedText.trim()) {
+      assistantMsg = { id: randomUUID(), role: 'assistant', text: streamedText.trim(), at: new Date().toISOString(), interrupted: true }
+    } else if (aborted) {
+      // 无文本时也落一条痕迹，避免用户回来只看到自己的提问、以为助手没听见。
+      assistantMsg = { id: randomUUID(), role: 'assistant', text: '（本轮回复已中断）', interrupted: true, at: new Date().toISOString() }
+    } else {
+      failed = String((err && err.message) || err).slice(0, 2000)
+      assistantMsg = { id: randomUUID(), role: 'assistant', text: failed, isError: true, at: new Date().toISOString() }
+    }
+  }
+  try {
+    const now = await loadChat(wid)
+    const base = now.filter(function (m) { return !(m && m.id === userMsg.id) })
+    const next = base.concat([userMsg])
+    if (assistantMsg) next.push(assistantMsg)
+    await saveChat(wid, next)
+  } catch (e) { /* ignore */ }
+  if (failed) sseSend(res, { type: 'error', error: failed })
+  clearHardTimer()
+  sseSend(res, { type: 'done', message: assistantMsg, interrupted: abort.signal.aborted })
+  activeChats.delete(wid)
+  try { res.end() } catch (e) { /* ignore */ }
+}
+
+
+/** 隐藏 DSH Agent 版本的工作台一轮对话（SSE 协议与经典模式一致）。 */
+async function runAgentChatRoute(ctx, req, res, cors, body) {
+  const wid = safeWorkbenchId(body && (body.workbenchId || body.sessionId))
+  const tabId = assistantTabId(body)
+  const message = String((body && body.message) || '').trim()
+  const state = body && body.state && typeof body.state === 'object' ? body.state : { tabs: [], activeTab: 0 }
+  if (!message) { replyJson(res, 400, { ok: false, error: '消息为空' }, cors); return }
+  if (message.length > 32000) { replyJson(res, 400, { ok: false, error: '消息过长（上限 32000 字符）' }, cors); return }
+  if (activeChats.has(wid)) { replyJson(res, 409, { ok: false, error: '上一条还在回复中，请稍候或先停止' }, cors); return }
+  if (!hostCtx) { replyJson(res, 500, { ok: false, error: 'host 未就绪' }, cors); return }
+  const abort = new AbortController()
+  const entry = { abort: abort, res: res, runtime: 'agent' }
+  activeChats.set(wid, entry)
+  const hardTimer = setTimeout(function () {
+    try { sseSend(res, { type: 'error', error: '本轮超过 180 秒已自动停止', code: 'TIMEOUT' }) } catch (e) { /* ignore */ }
+    try { abort.abort() } catch (e) { /* ignore */ }
+  }, 180000)
+  const clearHardTimer = function () { try { clearTimeout(hardTimer) } catch (e) { /* ignore */ } }
+  const settings = await loadSettings(wid)
+  const route = await resolveSelectedRoute(hostCtx, settings.model)
+  const sseHeaders = Object.assign({
+    'content-type': 'text/event-stream; charset=utf-8',
+    'cache-control': 'no-store',
+    connection: 'keep-alive',
+    'x-accel-buffering': 'no',
+    'referrer-policy': 'no-referrer',
+  }, cors || {})
+  res.writeHead(200, sseHeaders)
+  const emit = function (ev) { if (!abort.signal.aborted || ev.type === 'text' || ev.type === 'done') sseSend(res, ev) }
+  if (res && typeof res.on === 'function') res.on('close', function () { if (!res.writableEnded) { try { abort.abort() } catch (e) { /* ignore */ } } clearHardTimer() })
+  if (!route) {
+    const msg = '当前没有可用模型：请在 DeepSeek Harness 中配置默认模型后再试。'
+    sseSend(res, { type: 'error', error: msg, code: 'NO_MODEL' })
+    sseSend(res, { type: 'done', message: null, interrupted: true })
+    clearHardTimer()
+    activeChats.delete(wid)
+    try { res.end() } catch (e) { /* ignore */ }
+    return
+  }
+  emit({ type: 'start', model: route.label, provider: route.provider, modelId: route.model, tabId: tabId })
+  let failed = ''
+  let assistantMsg = null
+  let interrupted = false
+  try {
+    const result = await agentAssistant.runTurn({
+      wid: wid, tabId: tabId, message: message, state: state,
+      res: res, abort: abort, emit: emit,
+    })
+    assistantMsg = result.assistantMsg
+    failed = result.failed || ''
+    interrupted = !!result.interrupted
+    if (!failed) { modelStatus.ok = true; modelStatus.error = null }
+    else { modelStatus.ok = false; modelStatus.error = String(failed).slice(0, 500) }
+  } catch (err) {
+    console.error('[yh-olap] agent chat route failed:', (err && err.stack) || err)
+    failed = String((err && err.message) || err).slice(0, 2000)
+    modelStatus.ok = false
+    modelStatus.error = failed.slice(0, 500)
+    if (abort.signal.aborted) {
+      interrupted = true
+      assistantMsg = { id: randomUUID(), role: 'assistant', text: '（本轮回复已中断）', interrupted: true, at: new Date().toISOString() }
+    } else {
+      assistantMsg = { id: randomUUID(), role: 'assistant', text: failed, isError: true, at: new Date().toISOString() }
+    }
+  }
+  if (failed) sseSend(res, { type: 'error', error: failed })
+  clearHardTimer()
+  sseSend(res, { type: 'done', message: assistantMsg, interrupted: interrupted || abort.signal.aborted, runtime: 'agent' })
+  activeChats.delete(wid)
+  try { res.end() } catch (e) { /* ignore */ }
+}
+
+function handleChatAck(body) {
+  const id = body && body.id
+  const rec = id ? chatAcks.get(id) : null
+  if (!rec) return { ok: false, error: 'no pending action' }
+  rec.resolve({ ok: body.ok !== false, data: body.data || {}, error: body.error || '' })
+  return { ok: true }
+}
+
+
+// ===== WORKSTATION: RPC/SSE CORS（桌面 App / 本机 Web 的工作台跨源调用）=====
 // 桌面 Electron 页面 origin 是 dsh-app://app，客户端会 fetch 本机传输层的
 // /api/yh-olap/rpc —— 跨源请求需要 CORS 响应头（含 OPTIONS 预检）。
 // 白名单（大小写不敏感）：dsh-app://app；http(s):// 的 127.0.0.1 / localhost / [::1]（可带端口）。
 // 只回显精确 origin，不发 access-control-allow-credentials。
 const CORS_ALLOWED_ORIGIN = /^(?:dsh-app:\/\/app|https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?)$/i
+// 跨站简单请求（text/plain 等）不会触发 CORS 预检，但无法携带自定义头；
+// 因此所有非 OPTIONS 请求必须带 x-yh-olap-rpc: 1，配合 Origin / Host 校验形成浏览器侧授权边界。
+const RPC_HEADER = 'x-yh-olap-rpc'
+const ALLOWED_HOSTS = { '127.0.0.1': true, localhost: true, '::1': true, '[::1]': true }
+
+function hostnameOf(host) {
+  const h = String(host || '').trim().toLowerCase()
+  if (!h) return ''
+  if (h.charAt(0) === '[') { const i = h.indexOf(']'); return i > 0 ? h.slice(0, i + 1) : h }
+  return h.split(':')[0]
+}
+
+/** 纯函数：Host 必须指向本机（防 DNS rebinding）。 */
+function hostAllowed(request) {
+  const host = request && request.headers ? request.headers.host : ''
+  return !!ALLOWED_HOSTS[hostnameOf(host)]
+}
+
+/** 纯函数：Origin 缺省时留给自定义头兜底；有 Origin 则必须在白名单。 */
+function originAllowed(request) {
+  const origin = request && request.headers ? request.headers.origin : undefined
+  if (origin === undefined || origin === null || origin === '') return true
+  return typeof origin === 'string' && CORS_ALLOWED_ORIGIN.test(origin)
+}
 
 /** 纯函数：返回该请求应带的 CORS 响应头；无 Origin 或 origin 不在白名单时返回 null。 */
 function corsHeadersFor(request) {
@@ -845,7 +846,7 @@ function corsHeadersFor(request) {
   return {
     'access-control-allow-origin': origin,
     'access-control-allow-methods': 'POST, OPTIONS',
-    'access-control-allow-headers': 'content-type',
+    'access-control-allow-headers': 'content-type, x-yh-olap-rpc',
     'access-control-max-age': '600',
     vary: 'Origin',
     'cache-control': 'no-store',
@@ -883,21 +884,44 @@ async function readJsonBody(req2) {
 }
 
 export function apply(ctx, _config) {
+  hostCtx = ctx
+  try {
+    agentAssistant = createAgentAssistant({
+      ctx: ctx,
+      loadSettings: loadSettings,
+      saveSettings: saveSettings,
+      askClient: askClient,
+      runSqlFull: runSqlFull,
+      runMetadata: runMetadata,
+    })
+  } catch (e) { agentAssistant = null }
   const disposers = []
+  const corsPreflight = function (req2, res) {
+    const cors = corsHeadersFor(req2)
+    if (!cors) { replyJson(res, 403, { ok: false, error: 'origin not allowed' }); return null }
+    res.writeHead(204, cors)
+    res.end()
+    return cors
+  }
+  const guard = function (req2, res, methods) {
+    const cors = corsHeadersFor(req2)
+    if (req2.method === 'OPTIONS') return { handled: true, cors: corsPreflight(req2, res) }
+    if (!isLoopbackRequest(req2)) { replyJson(res, 403, { ok: false, error: 'loopback-only' }, cors); return { handled: true } }
+    if (!hostAllowed(req2)) { replyJson(res, 403, { ok: false, error: 'host not allowed' }, cors); return { handled: true } }
+    if (!originAllowed(req2)) { replyJson(res, 403, { ok: false, error: 'origin not allowed' }, cors); return { handled: true } }
+    const rpcHeader = req2.headers ? req2.headers[RPC_HEADER] : undefined
+    if (rpcHeader !== '1') { replyJson(res, 403, { ok: false, error: 'missing rpc header' }, cors); return { handled: true } }
+    if (methods.indexOf(req2.method) < 0) { replyJson(res, 405, { ok: false, error: 'method not allowed' }, cors); return { handled: true } }
+    return { handled: false, cors: cors }
+  }
+
   disposers.push(ctx.webServer.register({
     kind: 'exact',
     path: '/api/yh-olap/rpc',
     handler: async (req2, res) => {
-      const cors = corsHeadersFor(req2)
-      // OPTIONS 预检：合法 origin → 204 + 允许头；不合法 → 403（预检不带凭据，不需要回环校验）。
-      if (req2.method === 'OPTIONS') {
-        if (!cors) { replyJson(res, 403, { ok: false, error: 'origin not allowed' }); return }
-        res.writeHead(204, cors)
-        res.end()
-        return
-      }
-      if (!isLoopbackRequest(req2)) { replyJson(res, 403, { ok: false, error: 'loopback-only' }, cors); return }
-      if (req2.method !== 'POST') { replyJson(res, 405, { ok: false, error: 'method not allowed' }, cors); return }
+      const g = guard(req2, res, ['POST'])
+      if (g.handled) return
+      const cors = g.cors
       const body = await readJsonBody(req2)
       if (!body || typeof body.method !== 'string') { replyJson(res, 400, { ok: false, error: 'bad rpc body' }, cors); return }
       const fn = allHandlers[body.method]
@@ -910,13 +934,52 @@ export function apply(ctx, _config) {
       }
     },
   }))
-  ctx.tools.register(tool)
-  try {
-    registerOlapMode(ctx, disposers)
-  } catch (e) {
-    ctx.logger && ctx.logger.warn('yh-olap: olap mode init skipped: ' + (e && e.message))
-  }
+
+  disposers.push(ctx.webServer.register({
+    kind: 'exact',
+    path: '/api/yh-olap/chat',
+    handler: async (req2, res) => {
+      const g = guard(req2, res, ['POST'])
+      if (g.handled) return
+      const body = await readJsonBody(req2)
+      if (!body || typeof body.message !== 'string') { replyJson(res, 400, { ok: false, error: 'bad chat body' }, g.cors); return }
+      try {
+        await runChatRoute(ctx, req2, res, g.cors, body)
+      } catch (e) {
+        try { replyJson(res, 500, { ok: false, error: String(e && e.message) }, g.cors) } catch (e2) { /* ignore */ }
+      }
+    },
+  }))
+
+  disposers.push(ctx.webServer.register({
+    kind: 'exact',
+    path: '/api/yh-olap/chat/ack',
+    handler: async (req2, res) => {
+      const g = guard(req2, res, ['POST'])
+      if (g.handled) return
+      const body = await readJsonBody(req2)
+      replyJson(res, 200, body ? handleChatAck(body) : { ok: false, error: 'bad ack body' }, g.cors)
+    },
+  }))
+
+  disposers.push(ctx.webServer.register({
+    kind: 'exact',
+    path: '/api/yh-olap/chat/stop',
+    handler: async (req2, res) => {
+      const g = guard(req2, res, ['POST'])
+      if (g.handled) return
+      const body = await readJsonBody(req2)
+      const wid = safeWorkbenchId(body && (body.workbenchId || body.sessionId))
+      const rec = activeChats.get(wid)
+      if (rec) { try { rec.abort.abort() } catch (e) { /* ignore */ } }
+      replyJson(res, 200, { ok: true, stopped: !!rec }, g.cors)
+    },
+  }))
+
   return function dispose() {
-    for (const d of disposers) { try { d() } catch {} }
+    try { if (agentAssistant) agentAssistant.dispose() } catch (e) { /* ignore */ }
+    for (const d of disposers) { try { d() } catch (e) { /* ignore */ } }
+    for (const rec of activeChats.values()) { try { rec.abort.abort() } catch (e) { /* ignore */ } }
+    activeChats.clear()
   }
 }

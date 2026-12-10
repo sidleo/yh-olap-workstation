@@ -24,17 +24,28 @@ function ResultView(props) {
   const tab = activeTab(st)
   const r = tab && tab.result
   const [menu, setMenu] = useState(null) // { x, y, value, row }
-  const [loadingMore, setLoadingMore] = useState(false)
   useEffect(function () {
     if (!menu) return
     const onDoc = function () { setMenu(null) }
     document.addEventListener('mousedown', onDoc)
     return function () { document.removeEventListener('mousedown', onDoc) }
   }, [menu])
-  if (!r) return h('div', { className: 'yh-olap-hint' }, '无结果')
+  if (!r) {
+    const mac = (() => { try { return /Mac|iPhone|iPad/.test(navigator.platform || '') } catch (e) { return false } })()
+    return h('div', { className: 'yh-olap-empty' },
+      h('div', { className: 'yh-olap-empty-icon' }, '▤'),
+      h('strong', null, '还没有结果'),
+      h('p', null, '在编辑器里写好 SQL，按 ' + (mac ? '⌘' : 'Ctrl') + ' + Enter 执行'))
+  }
   const cols = toArray(r.columnNameList).map(function (c, i) { return { key: i, name: c } })
   const rows = toArray(r.list)
   const total = r.total !== undefined ? r.total : rows.length
+  if (!rows.length) {
+    return h('div', { className: 'yh-olap-empty' },
+      h('div', { className: 'yh-olap-empty-icon' }, '✓'),
+      h('strong', null, '查询成功，无数据'),
+      h('p', null, '结果 0 行；检查日期/过滤条件，或换个时间范围再试'))
+  }
   const cellOf = function (row, c) {
     if (row && typeof row === 'object' && !Array.isArray(row)) {
       if (Object.prototype.hasOwnProperty.call(row, c.name)) return row[c.name]
@@ -50,24 +61,6 @@ function ResultView(props) {
     if (copyToClipboard(text)) showToast(st, '已复制' + label)
     else showToast(st, '复制失败')
   }
-  const loadMore = function () {
-    const execId = tab && tab.executeId
-    if (!execId || loadingMore) return
-    setLoadingMore(true)
-    const pageNo = Math.floor(rows.length / 200) + 1
-    callHost('olap.result', { requestId: execId, pageNo: pageNo, pageSize: 200 }).then(function (res) {
-      setLoadingMore(false)
-      if (res && res.ok && res.data && Array.isArray(res.data.list) && res.data.list.length) {
-        tab.result = Object.assign({}, tab.result, {
-          list: rows.concat(res.data.list),
-          total: res.data.total !== undefined ? res.data.total : total,
-        })
-        if (bump) bump()
-      } else {
-        showToast(st, '没有更多数据')
-      }
-    })
-  }
   const head = h('thead', null, h('tr', null,
     h('th', { key: '__idx', className: 'yh-olap-th-idx' }, '#'),
     cols.map(function (c) { return h('th', { key: c.key, title: c.name }, c.name) })))
@@ -82,15 +75,18 @@ function ResultView(props) {
     })
     return h('tr', { key: ri }, h('td', { className: 'yh-olap-td-idx' }, ri + 1), cells)
   }))
-  const menuEl = menu ? createPortal(h('div', { className: 'yh-olap-cmenu', style: { left: menu.x, top: menu.y }, onMouseDown: function (e) { e.stopPropagation() } },
+  const menuEl = menu ? createPortal(h('div', { className: 'yh-olap-portal' }, h('div', { className: 'yh-olap-cmenu', style: { left: menu.x, top: menu.y }, onMouseDown: function (e) { e.stopPropagation() } },
     h('div', { className: 'yh-olap-citem', onClick: function () { copy(menu.value, '单元格') } }, '复制单元格'),
-    h('div', { className: 'yh-olap-citem', onClick: function () { copy(menu.row, '整行（Tab 分隔）') } }, '复制整行')), document.body) : null
+    h('div', { className: 'yh-olap-citem', onClick: function () { copy(menu.row, '整行（Tab 分隔）') } }, '复制整行'))), document.body) : null
+  const dlRow = tab && tab.executeId ? { requestId: tab.executeId, engine: Number(tab.engine) || 2 } : null
   return h('div', { className: 'yh-olap-reswrap' },
     h('div', { className: 'yh-olap-hint' },
-      '共 ' + total + ' 行（已加载 ' + rows.length + ' 行）',
-      total > rows.length && tab && tab.executeId
-        ? h('button', { className: 'yh-olap-mini', style: { marginLeft: 8 }, disabled: loadingMore, onClick: loadMore }, loadingMore ? '加载中…' : '加载更多')
-        : null),
+      h('span', null, total > rows.length
+        ? '共 ' + total + ' 行（仅显示前 ' + rows.length + ' 行，单次最多 200 行）'
+        : '共 ' + total + ' 行'),
+      dlRow ? h('span', { className: 'yh-olap-resdl', style: { marginLeft: 'auto', display: 'inline-flex', alignItems: 'center', gap: 6 } },
+        h('button', { className: 'yh-olap-mini yh-olap-resdl-fast', onClick: function () { downloadBlob('olap.history.fast', { requestId: dlRow.requestId, engine: dlRow.engine }, function (msg) { showToast(st, msg) }) }, title: '快速下载（≤1000 条结果）' }, '快速下载'),
+        h(HistoryDlBtn, { st: st, bump: bump, row: dlRow })) : null),
     h('table', { className: 'yh-olap-table' }, head, body),
     menuEl)
 }
@@ -117,7 +113,7 @@ function HistoryDlBtn(props) {
   }, [open])
   const pick = function (v) { setEng(v); setOpen(false) }
   return h('div', { ref: ref, className: 'yh-olap-histdlbtn', style: { position: 'relative', display: 'inline-flex', alignItems: 'center' } },
-    h('button', { className: 'yh-olap-mini blue', style: { borderTopRightRadius: 0, borderBottomRightRadius: 0, marginRight: 0 }, onClick: submit, title: '提交全量下载工单（引擎: ' + (eng === 1 ? 'hive' : 'impala') + '），完成后到下载页取件' }, '全量工单'),
+    h('button', { className: 'yh-olap-mini blue', style: { borderTopRightRadius: 0, borderBottomRightRadius: 0, marginRight: 0 }, onClick: submit, title: '提交全量下载工单（引擎: ' + (eng === 1 ? 'hive' : 'impala') + '），完成后到下载页取件' }, '全量下载'),
     h('button', { className: 'yh-olap-mini blue yh-olap-histdlarr', style: { borderTopLeftRadius: 0, borderBottomLeftRadius: 0, padding: '0 4px', minWidth: 18 }, onClick: function (e) { e.stopPropagation(); setOpen(!open) }, title: '选择下载引擎' }, '▾'),
     open ? h('div', { className: 'yh-olap-histdlmenu', style: { position: 'absolute', right: 0, top: '100%', zIndex: 30, minWidth: 90, background: 'var(--dsw-alias-bg-overlay,#1b2431)', border: '1px solid var(--dsw-alias-border-l2,#33455a)', borderRadius: 6, boxShadow: '0 6px 20px rgba(0,0,0,.4)', padding: 3 } },
       h('div', { className: 'yh-olap-citem', onClick: function () { pick(2) } }, 'impala 全量'),

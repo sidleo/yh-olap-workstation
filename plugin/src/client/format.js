@@ -6,10 +6,17 @@ function sqlMask(sql) {
   let i = 0, n = sql.length
   while (i < n) {
     const c = sql[i]
-    if (c === "'") {
+    if (c === "'" || c === '"' || c === '`') {
+      const quote = c
       mask[i] = 1; i++
-      while (i < n && sql[i] !== "'") { mask[i] = 1; i++ }
-      if (i < n) { mask[i] = 1; i++ }
+      while (i < n) {
+        if (sql[i] === quote) {
+          if (sql[i + 1] === quote) { mask[i] = 1; mask[i + 1] = 1; i += 2; continue }
+          mask[i] = 1; i++
+          break
+        }
+        mask[i] = 1; i++
+      }
     } else if (c === '-' && sql[i + 1] === '-') {
       while (i < n && sql[i] !== '\n') { mask[i] = 2; i++ }
     } else if (c === '/' && sql[i + 1] === '*') {
@@ -105,11 +112,103 @@ function lowerKeywordsIn(sql, mask) {
   return out.join('')
 }
 
+// 行首缩进统一到 4 空格制：1-4 → 4，5-8 → 8 …（0 保持不变）；制表按 4 空格计。
+function snapIndentWidth(w) {
+  if (w <= 0) return 0
+  if (w <= 4) return 4
+  return Math.round(w / 4) * 4
+}
+function reindentLines(text) {
+  return String(text || '').split('\n').map(function (line) {
+    const lead = (/^[ \t]*/.exec(line) || [''])[0]
+    const body = line.slice(lead.length).replace(/[ \t]+$/, '')
+    if (!body) return ''
+    return ' '.repeat(snapIndentWidth(lead.replace(/\t/g, '    ').length)) + body
+  }).join('\n')
+}
+// 去掉每行行首空白（只处理代码区；字符串/多行注释内部的续行保持原样），
+// 让格式化结果与输入缩进无关（可重复格式化而不越缩越深）。
+function stripLeadIndent(sql, mask) {
+  let out = ''
+  let lineStart = true
+  for (let i = 0; i < sql.length; i++) {
+    const c = sql[i]
+    if (lineStart) {
+      if (mask[i] === 0 && (c === ' ' || c === '\t')) continue
+      lineStart = false
+    }
+    out += c
+    if (c === '\n') lineStart = true
+  }
+  return out
+}
+// 每行行首的代码区括号深度（忽略字符串/注释里的括号）。
+function depthsAtLineStarts(text) {
+  const mask = sqlMask(text)
+  const depths = [0]
+  let depth = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (mask[i] === 0) {
+      if (c === '(') depth++
+      else if (c === ')') { if (depth > 0) depth-- }
+    }
+    if (c === '\n') depths.push(depth)
+  }
+  return depths
+}
+// 代码区里连续空格压成一个；字符串/注释里的空白原样保留（避免改坏字面量）。
+function collapseCodeSpaces(text) {
+  const mask = sqlMask(text)
+  let out = ''
+  let pending = false
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    if (mask[i] === 0 && (c === ' ' || c === '\t')) { pending = true; continue }
+    if (pending) {
+      const last = out[out.length - 1]
+      if (last && last !== '\n' && !/[ \t]/.test(last)) out += ' '
+      pending = false
+    }
+    out += c
+  }
+  return out
+}
+// group by 的「简单项」：纯数字、字段名（可带 a.b 限定）、反引号/双引号标识符。
+// 含函数调用 / 关键字 / 运算符等表达式 → 非简单（每个 item 单独一行）。
+function isSimpleGroupItem(text) {
+  const t = String(text || '').trim()
+  if (!t) return false
+  if (/^\d+$/.test(t)) return true
+  if (/^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(t)) return true
+  if (/^`[^`]*`$/.test(t) || /^"[^"]*"$/.test(t)) return true
+  return false
+}
+
+// 多行片段：代码区连续空格压成一个；首行原地（由调用方决定前缀），
+// 续行按代码区括号深度缩进（4 空格 × 层数，至少 4），保证所有缩进都是 4 的倍数。
+function alignLines(text) {
+  const compact = collapseCodeSpaces(String(text || '').split('\n').map(function (line) {
+    return line.replace(/[ \t]+$/, '')
+  }).join('\n'))
+  const lines = compact.split('\n')
+  const depths = depthsAtLineStarts(compact)
+  return lines.map(function (line, i) {
+    if (i === 0) return line.trimStart()
+    if (!line.trim()) return ''
+    return ' '.repeat(4 + 4 * depths[i]) + line.trimStart()
+  }).join('\n')
+}
+
 // 格式化 SQL：处理 select 字段列表（分组/别名）、from/join/where 布局
 function indentBlock(t) { return String(t || '').split('\n').map(function (l) { return l ? '    ' + l : l }).join('\n') }
 
-function formatSql(sql) {
+function formatSql(sql) { return sql && sql.trim() ? reindentLines(formatSqlRaw(sql)) : sql }
+
+function formatSqlRaw(sql) {
   if (!sql || !sql.trim()) return sql
+  // 先去掉输入行首缩进（代码区），格式化结果与输入缩进无关 → 重复格式化不会越缩越深
+  sql = stripLeadIndent(sql, sqlMask(sql))
   const mask = sqlMask(sql)
   const lower0 = lowerKeywordsIn(sql, mask)
   // 先提取文件头注释/说明行（-- 或 # 开头），再在 body 上检测 with/主查询
@@ -161,10 +260,11 @@ function formatSql(sql) {
       break
     }
     if (ctes.length) {
+      // CTE 列表沿用「逗号在前」：逗号放在 CTE 名称行首（`,b as (`），不放在上一个 CTE 的 `)` 行尾。
       const blocks = ctes.map(function (c, i2) {
-        return (i2 === 0 ? '' : ',\n') + c.nameSeg + ' as (\n' + indentBlock(formatSql(c.inner.trim())) + '\n)'
+        return (i2 === 0 ? '' : ',') + c.nameSeg + ' as (\n' + indentBlock(formatSql(c.inner.trim())) + '\n)'
       })
-      return (headPre + 'with\n' + blocks.join('') + '\n' + formatSql(tailPart ? tailPart.trim() : '')).trim()
+      return (headPre + 'with\n' + blocks.join('\n') + '\n' + formatSql(tailPart ? tailPart.trim() : '')).trim()
     }
   }
   // 无 with：body 继续（head 已提出）
@@ -270,7 +370,7 @@ function formatMain(sql) {
   let fieldBlock = ''
   for (let k = 0; k < fieldLinesOut.length; k++) {
     const fl = fieldLinesOut[k]
-    fieldBlock += IND + (k === 0 ? '' : ',') + fl.text + '\n'
+    fieldBlock += IND + (k === 0 ? '' : ',') + alignLines(fl.text) + '\n'
   }
   // 拼 select 头部
   let res = 'select\n' + fieldBlock.trimEnd()
@@ -283,9 +383,9 @@ function formatMain(sql) {
     // 找 rest 里顶层子句位置
     const marks = []
     let mm
-    const re = /(\binner join\b|\bleft join\b|\bright join\b|\bfull join\b|\bcross join\b|\bjoin\b|\bwhere\b|\bgroup by\b|\border by\b|\bhaving\b|\blimit\b|\bunion all\b|\bunion\b)/gi
+    const re = /(\binner\s+join\b|\bleft\s+join\b|\bright\s+join\b|\bfull\s+join\b|\bcross\s+join\b|\bleft\s+semi\s+join\b|\bleft\s+anti\s+join\b|\bleft\s+outer\s+join\b|\bright\s+outer\s+join\b|\bfull\s+outer\s+join\b|\bjoin\b|\bwhere\b|\bgroup\s+by\b|\border\s+by\b|\bhaving\b|\blimit\b|\bunion\s+all\b|\bunion\b)/gi
     while ((mm = re.exec(rest)) !== null) {
-      if (restMask[mm.index] === 0) marks.push({ idx: mm.index, end: mm.index + mm[0].length, kw: mm[1].toLowerCase() })
+      if (restMask[mm.index] === 0) marks.push({ idx: mm.index, end: mm.index + mm[0].length, kw: mm[1].toLowerCase().replace(/\s+/g, ' ') })
     }
     // 只保留括号外（顶层）子句 —— 子查询内的 where/group by 等不拆行
     {
@@ -314,26 +414,39 @@ function formatMain(sql) {
     for (let mi = 0; mi < marks.length; mi++) {
       const mk = marks[mi]
       if (mk.idx > cursor) {
-        const chunk = rest.slice(cursor, mk.idx).trim()
+        const chunk = alignLines(rest.slice(cursor, mk.idx).trim())
         if (chunk) lines.push(chunk)
       }
       // 找到子句内容结束（下一个 mark 或末尾）；内容从关键字后开始
       const nextIdx = mi + 1 < marks.length ? marks[mi + 1].idx : rest.length
-      const content = rest.slice(mk.end, nextIdx).trim().replace(/[ \t]{2,}/g, ' ')
+      const content = alignLines(rest.slice(mk.end, nextIdx).trim())
       // where 内 and/or 拆行；group by 字段逗号拆行（与 select 风格一致）
       if (mk.kw === 'where') {
         const conds = splitTopAndOr(content)
         if (conds.length > 1) {
           lines.push('where')
-          conds.forEach(function (cd, ci) { lines.push(IND + (ci === 0 ? '' : cd[0] + ' ') + cd[1].trim()) })
+          conds.forEach(function (cd, ci) { lines.push(IND + (ci === 0 ? '' : cd[0] + ' ') + alignLines(cd[1].trim())) })
         } else {
           lines.push('where ' + content)
         }
       } else if (mk.kw === 'group by' || mk.kw === 'order by') {
-        const items = content.split(',').map(function (x) { return x.trim() }).filter(Boolean)
-        if (items.length > 1 && mk.kw === 'group by') {
-          lines.push(mk.kw)
-          items.forEach(function (it, ii) { lines.push(IND + (ii === 0 ? '' : ',') + it) })
+        // 括号感知切分：函数参数里的逗号不当作 item 分隔
+        const items = splitCodeTop(content, sqlMask(content), ',').map(function (x) { return content.slice(x.start, x.end).trim() }).filter(Boolean)
+        if (mk.kw === 'group by' && items.some(function (it) { return !isSimpleGroupItem(it) })) {
+          // 表达式单独一行；相邻的简单项（数字/字段名）合并到一行，用 ', ' 连接。
+          // 行首逗号：第一行不加，其余行加（`,a.vendor_id, a.catg_m_id`）。
+          lines.push('group by')
+          const groups = []
+          items.forEach(function (it) {
+            const simple = isSimpleGroupItem(it)
+            const last = groups[groups.length - 1]
+            if (simple && last && last.simple) last.items.push(it)
+            else groups.push({ simple: simple, items: [it] })
+          })
+          groups.forEach(function (g, gi) { lines.push(IND + (gi === 0 ? '' : ',') + g.items.join(', ')) })
+        } else if (mk.kw === 'group by') {
+          // 纯数字或字段名：不换行
+          lines.push('group by' + (items.length ? ' ' + items.join(', ') : ''))
         } else {
           lines.push(mk.kw + (content ? ' ' + content : ''))
         }
@@ -368,7 +481,7 @@ function splitCodeTopAbs(sql, mask, a, b, sep) {
         cur = -1
       }
     }
-    if (cur === -1 && c !== ' ' && c !== '\t' && c !== '\n' && c !== '\r' && !(code && (c === sep || c === '(' || c === ')'))) cur = i
+    if (cur === -1 && c !== ' ' && c !== '\t' && c !== '\n' && c !== '\r' && !(code && (c === sep || c === ')'))) cur = i
   }
   if (cur !== -1) out.push({ start: cur, end: b, text: sql.slice(cur, b) })
   return out

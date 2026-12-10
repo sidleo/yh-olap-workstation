@@ -1,0 +1,3 @@
+- insert:
+    - id: yh-olap-test-fake-llm
+      name: yh-olap-test-fake-llm

@@ -8,14 +8,25 @@ import { activeTab, showToast } from './store.js'
         st.datasources = []; st.schemas = {}; st.tables = {}; st.columns = {}
         st.expanded = {}; st.collectTree = []; st.collectDirs = []
       }
+      st.dsState = 'loading'; st.dsError = ''
       callHost('olap.datasource').then(function (r) {
-        if (!r || !r.ok) return
+        if (!r || !r.ok) {
+          st.dsState = 'error'; st.dsError = (r && (r.error || r.httpError)) || '数据源加载失败'
+          bump()
+          return
+        }
         const list = toArray(r.data)
+        st.dsState = 'ok'
         st.datasources = list.map(function (d) { return { id: d.id, engine: String(d.engine), name: d.name } })
-        const has = !force && st.tabs.some(function (t) { return t.dsId !== undefined && t.dsId !== null && st.datasources.some(function (d) { return d.id === t.dsId }) })
-        if ((force || !has) && list.length) {
-          const imp = list.find(function (d) { return String(d.engine) === '2' }) || list[0]
-          for (const t of st.tabs) { t.engine = String(imp.engine); t.dsId = imp.id; t.params = {} }
+        if (list.length) {
+          const fallback = list.find(function (d) { return String(d.engine) === '2' }) || list[0]
+          const fallbackIds = []
+          for (const t of st.tabs) {
+            const ok = t.dsId !== undefined && t.dsId !== null && list.some(function (d) { return d.id === t.dsId })
+            if (!ok) { t.engine = String(fallback.engine); t.dsId = fallback.id; fallbackIds.push(t.id) }
+          }
+          // 切账号只收敛不可用的数据源，不碰用户手填的 ${} 参数。
+          if (fallbackIds.length) showToast(st, '标签 #' + fallbackIds.join('、#') + ' 的数据源在当前账号不可用，已回退 ' + fallback.name)
         }
         bump()
         loadSchemas(st, sid, bump)
@@ -28,7 +39,7 @@ import { activeTab, showToast } from './store.js'
       const key = String(tab.dsId)
       if (st.schemas[key]) return
       callHost('olap.schemas', { dsId: tab.dsId, engine: tab.engine }).then(function (r) {
-        if (!r || !r.ok) return
+        if (!r || !r.ok) { st.dsError = '库表加载失败'; bump(); return }
         st.schemas[key] = toArray(r.data)
         bump()
         // 补全依赖表名：库加载后即预取各库表名（列仍留给按需加载）
@@ -56,11 +67,12 @@ import { activeTab, showToast } from './store.js'
     }
     function loadCollect(st, sid, bump) {
       callHost('olap.collect.tree').then(function (r) {
-        if (!r || !r.ok) return
+        if (!r || !r.ok) { st.collectState = 'error'; bump(); return }
         const d = r.data
         if (d && Array.isArray(d.subNodeListVO)) st.collectTree = d.subNodeListVO
         else if (Array.isArray(d)) st.collectTree = d
         else st.collectTree = []
+        st.collectState = 'ok'
         bump()
       })
       callHost('olap.collect.dirs').then(function (r) {

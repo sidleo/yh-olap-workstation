@@ -182,13 +182,13 @@ function AccountSel(props) {
   }
   return h('div', { className: 'yh-olap-accwrap', ref: rootRef },
     h('button', { className: 'yh-olap-accbtn' + (open ? ' on' : ''), onClick: function () { setOpen(!open) }, title: '选择账号（切换后自动刷新库表）' }, curName + (open ? ' ▴' : ' ▾')),
-    open ? h('div', { className: 'yh-olap-accmenu' },
+    open ? h('div', { className: 'yh-olap-accmenu', role: 'menu', 'data-window-drag-recall': '' },
       toArray(st.accounts).map(function (a) {
-        return h('div', { key: a.username, className: 'yh-olap-accitem' + (a.username === st.currentAccount ? ' on' : ''), onMouseDown: function (e) { e.preventDefault() }, onClick: function () { choose(a.username) } },
+        return h('div', { key: a.username, className: 'yh-olap-accitem' + (a.username === st.currentAccount ? ' on' : ''), role: 'menuitem', tabIndex: 0, 'data-window-drag-recall': '', onMouseDown: function (e) { e.preventDefault() }, onKeyDown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(a.username) } }, onClick: function () { choose(a.username) } },
           h('span', { className: 'yh-olap-accname' }, a.username),
           h('span', { className: 'yh-olap-accnick' }, (a.alias && a.alias !== a.username) ? a.alias : ''))
       }),
-      h('div', { className: 'yh-olap-accitem mgr', onMouseDown: function (e) { e.preventDefault() }, onClick: function () { choose('__manage__') } }, '⚙ 账号管理'))
+      h('div', { className: 'yh-olap-accitem mgr', role: 'menuitem', tabIndex: 0, 'data-window-drag-recall': '', onMouseDown: function (e) { e.preventDefault() }, onKeyDown: function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose('__manage__') } }, onClick: function () { choose('__manage__') } }, '⚙ 账号管理'))
       : null)
 }
 

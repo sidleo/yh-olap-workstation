@@ -1,7 +1,8 @@
 // CodeMirror 6 SQL 编辑器
 //
 // 能力：按引擎（hive/impala/ck/doris）的语法高亮、关键字/函数/库/表/字段/别名补全、
-// 悬浮字段注释、查找替换（CM search）、多光标、折叠、括号匹配、格式化、执行选区、${var} 高亮。
+// 悬浮字段注释、查找替换（CM search）、多光标、折叠、括号匹配、格式化、执行选区、${var} 高亮、
+// 双击 ( / ) 或括号内空白选中括号内全部文本。
 //
 // 关键设计：
 // - 一个 EditorView；切 SQL 标签用 per-(session,tab) 的 EditorState 缓存恢复（撤销栈/选区/滚动保留）。
@@ -13,7 +14,7 @@ import { EditorState, Compartment, Prec, EditorSelection } from '@codemirror/sta
 import {
   EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter,
   highlightSpecialChars, drawSelection, dropCursor, rectangularSelection, crosshairCursor,
-  hoverTooltip, ViewPlugin, Decoration, tooltips,
+  hoverTooltip, ViewPlugin, Decoration, tooltips, placeholder,
 } from '@codemirror/view'
 import { defaultKeymap, history, historyKeymap, indentMore, indentLess } from '@codemirror/commands'
 import { bracketMatching, foldGutter, foldKeymap, indentOnInput, indentUnit, syntaxHighlighting, HighlightStyle } from '@codemirror/language'
@@ -24,6 +25,7 @@ import { tags } from '@lezer/highlight'
 
 import { engineWords } from '../sql/engine-words.js'
 import { buildCandidates, inputChain, aliasTableMap } from '../sql/completion-core.js'
+import { bracketHitRange } from './editor-brackets.js'
 import { formatSql } from './format.js'
 import { activeTab, wsScheduleSave, showToast } from './store.js'
 import { loadColumns } from './resources.js'
@@ -272,9 +274,120 @@ function engineLabel(engine) {
   return e === '1' ? 'hive' : e === '2' ? 'impala' : e === '3' ? 'ck' : e === '4' ? 'doris' : 'sql'
 }
 
+// ---------- 双击括号选内容 ----------
+// 用 mousedown(detail===2) 而不是 dblclick：第二次 mousedown 落在语法高亮的 span 上时，
+// CM 会重绘该行，浏览器不再派发 click/dblclick（实测 mousedown 一定派发）。
+// 触发范围：点中 ( / ) 的字形，或点中括号内任意空白（空格/制表按字形矩形判定；换行与行尾
+// 空白区按「点击落在行尾最后一个字形右侧」判定）。点括号内文字、括号外其他位置保持默认选词。
+const bracketDblHandlers = EditorView.domEventHandlers({
+  mousedown: function (event, view) {
+    if (event.detail !== 2 || event.button !== 0) return false
+    if (event.altKey || event.ctrlKey || event.metaKey) return false
+    try {
+      const index = bracketIndexAtPoint(view, event)
+      if (index < 0) return false
+      const range = bracketHitRange(view.state.doc.toString(), index)
+      if (!range) return false
+      pendingBracketSelection.set(view, { from: range.from, to: range.to })
+      view.dispatch({ selection: { anchor: range.from, head: range.to }, userEvent: 'select.pointer' })
+      return true
+    } catch (e) { return false }
+  },
+})
+
+// 选区立即消失的修复：编辑器已有选区时（例如 ControlOrMeta+a 后）双击括号，我们在第二次
+// mousedown dispatch 的区间会在 mouseup 时丢掉原生 DOM 选区，约 100ms 后 CM 的观察者再按
+// DOM 选区把状态同步成折叠（实测：浏览器在第二次 mouseup 的默认动作里清掉原生选区，
+// 触发后续 selectionchange；此时 CM 已没有 MouseSelection，没人 cancel 这个默认动作）。
+// 给 view.win 注册 bubble 阶段 mouseup（晚于 document 级 MouseSelection.up）：本次双击刚
+// dispatch 的区间还挂起时，跳过 mouseup 默认动作保住原生选区；若状态被改掉了再幂等重放一次
+// （当前选区已是目标区间就不 dispatch），随后清空挂起状态。
+// 挂起状态按 view 存 WeakMap；ViewPlugin 的 destroy 移除监听，标签切换/视图重建不泄漏。
+const pendingBracketSelection = new WeakMap()
+
+const bracketSelectionGuard = ViewPlugin.define(function (view) {
+  // view.win 是 @internal；用公开 DOM 取同源 window。
+  const win = (view.dom && view.dom.ownerDocument && view.dom.ownerDocument.defaultView) || window
+  function onMouseUp(event) {
+    const target = pendingBracketSelection.get(view)
+    if (!target) return
+    pendingBracketSelection.delete(view)
+    if (event.button !== 0) return
+    event.preventDefault()
+    const sel = view.state.selection.main
+    if (sel.from === target.from && sel.to === target.to) return
+    view.dispatch({ selection: { anchor: target.from, head: target.to }, userEvent: 'select.pointer' })
+  }
+  if (win) win.addEventListener('mouseup', onMouseUp)
+  return {
+    destroy: function () {
+      if (win) win.removeEventListener('mouseup', onMouseUp)
+      pendingBracketSelection.delete(view)
+    },
+  }
+}, {
+  eventHandlers: {
+    mousedown: function (event, view) {
+      if (event.detail <= 1) pendingBracketSelection.delete(view) // 非双击：清掉上一次的挂起状态
+      return false
+    },
+  },
+})
+
+/** 文档空间里的字符矩形（coordsAtPos 的左右侧矩形围成字形宽度）。 */
+function charBox(view, pos) {
+  const a = view.coordsAtPos(pos, 1)
+  const b = view.coordsAtPos(pos + 1, -1)
+  if (!a || !b) return null
+  return { left: Math.min(a.left, b.right), right: Math.max(a.left, b.right), top: Math.min(a.top, b.bottom), bottom: Math.max(a.bottom, b.top) }
+}
+/** 点击落在哪个候选字符（pos-1 / pos）的字形内；match 过滤可命中的字符。 */
+function glyphIndexAtPoint(view, event, pos, match) {
+  const doc = view.state.doc
+  let hit = -1
+  let best = Infinity
+  // 点击位置落在字符边界上（字符前或字符后），两个候选都按字形矩形校验是否真的点在字符上。
+  for (const p of [pos - 1, pos]) {
+    if (p < 0 || p >= doc.length) continue
+    if (!match(doc.sliceString(p, p + 1))) continue
+    const box = charBox(view, p)
+    if (!box) continue
+    if (event.clientX < box.left - 1 || event.clientX > box.right + 1) continue
+    if (event.clientY < box.top - 1 || event.clientY > box.bottom + 1) continue
+    const dist = Math.abs(event.clientX - (box.left + box.right) / 2)
+    if (dist < best) { best = dist; hit = p }
+  }
+  return hit
+}
+function isBracketChar(ch) { return ch === '(' || ch === ')' }
+function isInlineSpaceChar(ch) { return ch === ' ' || ch === '\t' }
+/**
+ * 双击命中的字符索引（括号字形 / 括号内空白字符）；点在其他位置返回 -1。
+ * 换行与行尾空白区：posAtCoords 落在行尾时取换行符，但要求点击确实在行尾最后一个字形右侧，
+ * 避免点中行尾文字（右半边）时误触发。
+ */
+function bracketIndexAtPoint(view, event) {
+  const pos = view.posAtCoords({ x: event.clientX, y: event.clientY })
+  if (pos == null) return -1
+  const bracket = glyphIndexAtPoint(view, event, pos, isBracketChar)
+  if (bracket >= 0) return bracket
+  const space = glyphIndexAtPoint(view, event, pos, isInlineSpaceChar)
+  if (space >= 0) return space
+  const doc = view.state.doc
+  if (pos >= doc.length) return -1
+  const line = doc.lineAt(pos)
+  if (pos !== line.to) return -1
+  if (line.length === 0) return pos // 空行：整行都是空白
+  const last = charBox(view, line.to - 1)
+  if (!last || event.clientX <= last.right) return -1
+  return pos
+}
+
 // ---------- per-tab 状态缓存 ----------
 const stateCache = new Map()
 function cacheKey(sid, tabId) { return String(sid) + '|' + String(tabId) }
+/** 关闭标签时清掉该标签的编辑器撤销栈/滚动缓存，避免新标签复用 id 时串旧内容。 */
+export function forgetEditorState(sid, tabId) { stateCache.delete(cacheKey(sid, tabId)) }
 
 // ---------- React 组件 ----------
 export function SqlEditor(props) {
@@ -334,7 +447,8 @@ export function SqlEditor(props) {
         const changes = lines.map(function (l) {
           if (allCommented) {
             const idx = l.text.indexOf('--')
-            return { from: l.from + idx, to: l.from + idx + 2, insert: '' }
+            const after = l.text.charAt(idx + 2) === ' ' ? idx + 3 : idx + 2
+            return { from: l.from + idx, to: l.from + after, insert: '' }
           }
           return { from: l.from, to: l.from, insert: '-- ' }
         })
@@ -405,6 +519,7 @@ export function SqlEditor(props) {
       highlightActiveLine(),
       highlightSelectionMatches(),
       search({ top: false }),
+      placeholder('在这里写 SQL，按 ' + (/Mac|iPhone|iPad/.test((typeof navigator !== 'undefined' && navigator.platform) || '') ? '⌘' : 'Ctrl') + ' + Enter 执行'),
       tooltips({ parent: tipHost || document.body }),
       paramHighlight,
       syntaxHighlighting(highlightStyle),
@@ -412,6 +527,8 @@ export function SqlEditor(props) {
       makeHoverTooltip(propsRef),
       comps.theme.of(EditorView.theme({}, { dark: !!initialDark })),
       comps.dialect.of(sqlLang(initialEngine)),
+      bracketDblHandlers,
+      bracketSelectionGuard,
       keymap.of([
         ...closeBracketsKeymap,
         ...defaultKeymap,
@@ -434,7 +551,7 @@ export function SqlEditor(props) {
     const t = currentTab()
     if (!t) return
     t.sql = view.state.doc.toString()
-    wsScheduleSave(p.sid, 800)
+    wsScheduleSave(p.sid, 250)
     if (bumpTimer.current) clearTimeout(bumpTimer.current)
     bumpTimer.current = setTimeout(function () { if (propsRef.current.bump) propsRef.current.bump() }, 250)
   }
@@ -464,6 +581,12 @@ export function SqlEditor(props) {
       format: function () { formatKeyRun(view) },
       focus: function () { view.focus() },
       getView: function () { return view },
+      getSelection: function () {
+        try {
+          const sel = view.state.selection.main
+          return { text: sel.empty ? '' : view.state.sliceDoc(sel.from, sel.to), from: sel.from, to: sel.to, empty: sel.empty }
+        } catch (e) { return null }
+      },
     })
     let ro = null
     try { ro = new ResizeObserver(function () { view.requestMeasure() }); ro.observe(host) } catch (e) {}

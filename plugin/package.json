@@ -1,7 +1,7 @@
 {
   "name": "dsh-yh-olap-workstation",
-  "version": "1.0.13",
-  "description": "yh-olap 右侧栏工具：永辉 OLAP 的 SQL 编辑/执行/结果面板（per-session 持久化，impala/hive 引擎词表与补全）。",
+  "version": "2.0.0",
+  "description": "yh-olap 独立工作台：左侧栏入口 + main 全局面板，SQL 编辑/执行/结果与右侧 AI 助手（不依赖 DSH 会话）。",
   "type": "module",
   "main": "./src/host.js",
   "exports": {
@@ -18,7 +18,8 @@
     "icon.svg",
     "cordis.patch.yml",
     "README.md",
-    "THIRD_PARTY_NOTICES.md"
+    "THIRD_PARTY_NOTICES.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "node build.mjs",
@@ -33,13 +34,11 @@
     "plugin",
     "olap",
     "sql",
-    "workstation",
-    "yonghui"
+    "workbench",
+    "yonghui",
+    "assistant"
   ],
   "license": "MIT",
-  "peerDependencies": {
-    "@deepseek-ai/dsh": "^0.2.0-rc.1"
-  },
   "devDependencies": {
     "@codemirror/lang-sql": "6.10.0",
     "codemirror": "6.0.2",
@@ -63,5 +62,9 @@
   "bugs": {
     "url": "https://github.com/sidleo/yh-olap-workstation/issues"
   },
-  "author": "sidleo"
+  "author": "sidleo",
+  "engines": {
+    "node": ">=20",
+    "dsh": ">=0.2.1-rc.5 <0.3.0"
+  }
 }

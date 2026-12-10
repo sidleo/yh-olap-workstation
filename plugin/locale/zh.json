@@ -1,6 +1,6 @@
 {
   "meta": {
-    "title": "OLAP 查询工具",
-    "description": "在右侧栏打开永辉 OLAP：SQL 编辑（impala/hive 引擎词表与补全）、执行、结果、历史与下载。按会话自动保存。"
+    "title": "OLAP 工作台",
+    "description": "左侧栏进入的永辉 OLAP 独立工作台：SQL 编辑（impala/hive 引擎词表与补全）、执行、结果、历史与下载，右侧自带 AI 助手；不依赖 DSH 会话。"
   }
 }

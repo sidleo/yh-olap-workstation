@@ -4,7 +4,7 @@ import { useState, useEffect, useRef } from 'react'
 import { h, toArray, copyToClipboard } from './util.js'
 import { callHost } from './rpc.js'
 import { showToast, activeTab, wsNextTabId, wsNoteFile } from './store.js'
-import { loadTables, loadColumns, collectRefresh, collectNewDir, collectRename, collectDelete } from './resources.js'
+import { loadTables, loadColumns, loadDatasources, collectRefresh, collectNewDir, collectRename, collectDelete } from './resources.js'
 
 // ===== WORKSTATION: 收藏右键菜单（新建子目录/重命名/删除/刷新）=====
 function CollectMenu(props) {
@@ -27,8 +27,10 @@ function CollectMenu(props) {
   const items = []
   const act = function (fn) { st.collectMenu = null; bump(); fn() }
   if (isDir) items.push({ label: '新建子目录', fn: function () { collectNewDir(st, bump, node.id, node.name) } })
-  items.push({ label: '重命名', fn: function () { collectRename(st, bump, node) } })
-  items.push({ label: '删除', fn: function () { collectDelete(st, bump, node) } })
+  if (node && node.id && String(node.id) !== '0') {
+    items.push({ label: '重命名', fn: function () { collectRename(st, bump, node) } })
+    items.push({ label: '删除', fn: function () { collectDelete(st, bump, node) } })
+  }
   items.push({ label: '刷新', fn: function () { collectRefresh(st, sid, bump) } })
   const px = Math.min(m.x, window.innerWidth - 150)
   const py = Math.min(m.y, window.innerHeight - items.length * 30 - 10)
@@ -82,14 +84,20 @@ function nodeRow(label, color, depth, hasKids, open, onClick, extra, tip, icon) 
 }
 
 function SchemaTree(props) {
-  const { st, sid, bump } = props
+  const { st, sid, bump, filter } = props
   const tab = activeTab(st)
   const dsKey = String(tab && tab.dsId)
-  const schemas = st.schemas[dsKey] || []
+  const q = String(filter || '').trim().toLowerCase()
+  const match = function (text) { return !q || String(text || '').toLowerCase().indexOf(q) >= 0 }
+  const schemas = (st.schemas[dsKey] || []).filter(function (s) {
+    if (match(s.name)) return true
+    const tbls = st.tables[dsKey + '/' + s.id]
+    return !!(tbls && (tbls.list || []).some(function (t) { return match(t.name) }))
+  })
   const rows = []
   schemas.forEach(function (s) {
     const eKey = 's' + s.id
-    const open = !!st.expanded[eKey]
+    const open = !!st.expanded[eKey] || !!q
     // ===== WORKSTATION: 右键库 → 复制库名 =====
     rows.push(h('div', { onContextMenu: function (e) { e.preventDefault(); e.stopPropagation(); st.schemaMenu = { kind: 'schema', schema: s.name, x: e.clientX, y: e.clientY }; bump() } },
       nodeRow(s.name, 'var(--dsw-alias-label-primary,#e8eef5)', 0, true, open, function () {
@@ -100,9 +108,9 @@ function SchemaTree(props) {
     if (open) {
       const tbls = st.tables[dsKey + '/' + s.id]
       if (tbls && tbls.list) {
-        tbls.list.forEach(function (t) {
+        tbls.list.filter(function (t) { return match(t.name) || (st.expanded['t' + t.tableId]) }).forEach(function (t) {
           const tKey = 't' + t.tableId
-          const to = !!st.expanded[tKey]
+          const to = !!st.expanded[tKey] || !!q
           // ===== WORKSTATION: 右键表 → 复制库名/表名 =====
           rows.push(h('div', { onContextMenu: function (e) { e.preventDefault(); e.stopPropagation(); st.schemaMenu = { kind: 'table', schema: s.name, table: t.name, x: e.clientX, y: e.clientY }; bump() } },
             nodeRow(t.name, 'var(--dsw-alias-label-primary,#e8eef5)', 1, true, to, function () {
@@ -112,7 +120,7 @@ function SchemaTree(props) {
             })))
           if (to) {
             const cs = st.columns[s.id + '/' + t.tableId]
-            if (cs && cs.columns) cs.columns.forEach(function (c) {
+            if (cs && cs.columns) cs.columns.filter(function (c) { return match(c.name) || match(c.cnName) || match(c.comment) }).forEach(function (c) {
               const cm = c.cnName || c.comment || ''
               rows.push(h('div', { className: 'yh-olap-node yh-olap-field', title: cm ? (c.name + (c.cnName ? '  ' + c.cnName : '') + (c.comment && c.comment !== c.cnName ? '  ' + c.comment : '')) : c.name, style: { paddingLeft: 6 + 2 * 12 },
                 // ===== WORKSTATION: 右键字段 → 复制库名/表名/字段名 =====
@@ -127,8 +135,20 @@ function SchemaTree(props) {
       }
     }
   })
-  return h('div', { className: 'yh-olap-ltree' },
-    rows.length ? rows : h('div', { className: 'yh-olap-hint' }, '选择数据源后显示库表'))
+  let hint = null
+  if (!rows.length) {
+    if (q) hint = h('div', { className: 'yh-olap-hint' }, '没有匹配的库表')
+    else if (st.dsState === 'loading') hint = h('div', { className: 'yh-olap-hint' }, '正在加载数据源…')
+    else if (st.dsState === 'error') {
+      hint = h('div', { className: 'yh-olap-hint yh-olap-hint-col' },
+        h('span', null, '数据源加载失败' + (st.dsError ? '：' + st.dsError : '')),
+        h('button', { className: 'yh-olap-mini', onClick: function () { loadDatasources(st, sid, bump, true) } }, '重试'))
+    } else {
+      const at = activeTab(st)
+      hint = h('div', { className: 'yh-olap-hint' }, at && at.dsId !== undefined && at.dsId !== null ? '该数据源暂无库表' : '选择数据源后显示库表')
+    }
+  }
+  return h('div', { className: 'yh-olap-ltree' }, rows.length ? rows : hint)
 }
 
 function CollectNode(props) {
@@ -161,8 +181,8 @@ function CollectNode(props) {
     st.activeTab = nid
     wsNoteFile(st, String(nid))
     // 立即落盘（含 __name = 收藏名、__collectId = 收藏 id，刷新恢复时显示名/去重）
-    callHost('ws.workspace.save', { sessionId: sid, kind: 'sql', name: String(nid), content: ntab.sql })
-    callHost('ws.workspace.save', { sessionId: sid, kind: 'params', name: String(nid), content: JSON.stringify(Object.assign({}, ntab.params, { __name: ntab.name, __collectId: ntab.collectId })) })
+    callHost('ws.workspace.save', { workbenchId: sid, kind: 'sql', name: String(nid), content: ntab.sql })
+    callHost('ws.workspace.save', { workbenchId: sid, kind: 'params', name: String(nid), content: JSON.stringify(Object.assign({}, ntab.params, { __name: ntab.name, __collectId: ntab.collectId })) })
     bump()
   }
   return h('div', { onContextMenu: function (e) { e.preventDefault(); e.stopPropagation(); st.collectMenu = { node: node, x: e.clientX, y: e.clientY }; bump() } },
@@ -170,17 +190,31 @@ function CollectNode(props) {
     open && isDir && kids ? kids.map(function (k) { return h(CollectNode, { st: st, sid: sid, node: k, depth: depth + 1, bump: bump }) }) : null)
 }
 
+function filterCollectNodes(nodes, q) {
+  const out = []
+  toArray(nodes).forEach(function (n) {
+    if (!n) return
+    const kids = filterCollectNodes(n.subNodeListVO, q)
+    if (!q || String(n.name || '').toLowerCase().indexOf(q) >= 0 || kids.length) out.push(Object.assign({}, n, { subNodeListVO: kids }))
+  })
+  return out
+}
+
 function CollectTree(props) {
-  const { st, sid, bump } = props
+  const { st, sid, bump, filter } = props
+  const q = String(filter || '').trim().toLowerCase()
+  const list = filterCollectNodes(st.collectTree, q)
   const closeMenu = function () { if (st.collectMenu) { st.collectMenu = null; bump() } }
   // 根节点「我的收藏」：右键可新建子目录/刷新（不提供重命名/删除，与需求一致）
   const rootRow = h('div', { onContextMenu: function (e) { e.preventDefault(); e.stopPropagation(); st.collectMenu = { node: { id: 0, name: '我的收藏', nodeType: 2 }, x: e.clientX, y: e.clientY }; bump() } },
     nodeRow('我的收藏', 'var(--dsw-alias-label-primary,#e8eef5)', 0, false, false, function () { st.leftTab === 'collect' ? collectRefresh(st, sid, bump) : null; bump() }, null, undefined, undefined))
   return h('div', { className: 'yh-olap-ltree', onClick: closeMenu, onContextMenu: closeMenu },
     rootRow,
-    st.collectTree.length ? st.collectTree.map(function (node) {
+    list.length ? list.map(function (node) {
       return h(CollectNode, { st: st, sid: sid, node: node, depth: 1, bump: bump })
-    }) : null)
+    }) : (st.collectState === 'error'
+      ? h('div', { className: 'yh-olap-hint yh-olap-hint-col' }, h('span', null, '收藏加载失败'), h('button', { className: 'yh-olap-mini', onClick: function () { collectRefresh(st, sid, bump) } }, '重试'))
+      : h('div', { className: 'yh-olap-hint' }, q ? '没有匹配的收藏' : (st.collectState === 'loading' ? '正在加载收藏…' : '暂无收藏'))))
 }
 
 // ===== WORKSTATION: 收藏目录树（仅目录，nodeType 2）路径查找，供保存弹窗树状选择 =====

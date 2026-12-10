@@ -1,4 +1,4 @@
-// Host RPC 客户端：POST /api/yh-olap/rpc。
+// Host RPC / SSE 客户端基址。
 //
 // 桌面 App（Electron）的页面 origin 是 dsh-app://app，不能用相对路径（会解析到
 // dsh-app://app/api/... → 404），必须用 __DSH_TRANSPORT__.streamBaseUrl 的绝对地址；
@@ -13,10 +13,25 @@ function transportBase() {
   return ''
 }
 
-export function rpcUrl() {
+export function apiUrl(path) {
   const base = transportBase()
-  if (base) return base + '/api/yh-olap/rpc'
-  return '/api/yh-olap/rpc'
+  return base ? base + path : path
+}
+
+export function rpcUrl() {
+  return apiUrl('/api/yh-olap/rpc')
+}
+
+export function chatUrl() {
+  return apiUrl('/api/yh-olap/chat')
+}
+
+export function chatAckUrl() {
+  return apiUrl('/api/yh-olap/chat/ack')
+}
+
+export function chatStopUrl() {
+  return apiUrl('/api/yh-olap/chat/stop')
 }
 
 export function callHost(method, args) {
@@ -24,7 +39,7 @@ export function callHost(method, args) {
   try { url = rpcUrl() } catch (e) { url = '/api/yh-olap/rpc' }
   return fetch(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', 'x-yh-olap-rpc': '1' },
     body: JSON.stringify({ method: method, args: args === undefined ? {} : args }),
     credentials: 'omit',
     cache: 'no-store',

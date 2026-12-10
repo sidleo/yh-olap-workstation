@@ -1,11 +1,13 @@
-// test/desktop-check.mjs —— 桌面 App（Electron）落地验证（只读）
+// test/desktop-check.mjs —— 桌面 App（Electron）落地验证
 //
 // 前置：DeepSeek Harness.app 以 --remote-debugging-port=9222 运行（App 默认带），且插件已装进
-//       当前 desktop profile 并重启过。本脚本通过 CDP 连接已打开页面，验证：
+//       当前 desktop profile 并重启过。本脚本通过 CDP 连接已打开的桌面页面（必须 dsh-app://
+//       origin），会点击左侧入口挂载工作台，首次可能触发一次旧工作区迁移（属于预期行为，
+//       不是纯只读）。验证：
 //   A) 页面没有「Failed to load plugins」/ 插件 entry 在 __DSH_BOOT__ 中；
 //   B) 桌面 origin（dsh-app://app）下 fetch(streamBaseUrl + '/api/yh-olap/rpc') 真的能拿到
-//      {ok:true} —— 这是 CORS + 绝对基址修复的核心证据（相对路径在桌面会 404）；
-//   C) （有会话时）右侧栏引导页出现「OLAP 查询」工具卡；已打开时 `.cm-editor` 挂载。
+//      {ok:true} —— 这是 CORS + 绝对基址修复的核心证据；
+//   C) 左侧栏出现「OLAP 工作台」入口；点击后 main 全局面板挂载（CM/助手/顶栏），右侧栏无 OLAP。
 //
 // 用法：node test/desktop-check.mjs          # 默认 CDP 9222
 //       CDP_PORT=9223 node test/desktop-check.mjs
@@ -13,8 +15,8 @@
 const CDP = 'http://127.0.0.1:' + (process.env.CDP_PORT || '9222')
 let targets
 try { targets = await (await fetch(CDP + '/json')).json() } catch (e) { console.error('连不上 CDP：' + CDP); process.exit(2) }
-const page = targets.find((t) => t.type === 'page' && /DeepSeek Harness|dsh-app/.test(t.title + ' ' + t.url)) || targets.find((t) => t.type === 'page')
-if (!page) { console.error('没有可用的页面 target'); process.exit(2) }
+const page = targets.find((t) => t.type === 'page' && String(t.url || '').startsWith('dsh-app://'))
+if (!page) { console.error('没有 dsh-app:// 页面 target（是不是连到了 web 实例？）'); process.exit(2) }
 
 const ws = new WebSocket(page.webSocketDebuggerUrl)
 let seq = 0
@@ -41,22 +43,32 @@ const info = await evaluate(`(async () => {
   const rows = (boot.entries || []).map(e => e.id)
   const out = {
     origin: location.origin,
-    protocol: location.protocol,
     hasBoot: !!window.__DSH_BOOT__,
     pluginRow: rows.includes('dsh-yh-olap-workstation'),
     failedText: (document.body.innerText || '').includes('Failed to load plugins'),
     transport: (window.__DSH_TRANSPORT__ && window.__DSH_TRANSPORT__.streamBaseUrl) || '',
-    rightbarText: (document.querySelector('[data-slot="rightbar"]') || {}).innerText || '',
+    entry: !!document.querySelector('button[aria-label="OLAP 工作台"]'),
     hasPanel: !!document.querySelector('[data-yh-olap-root]'),
     hasCm: !!document.querySelector('.cm-editor'),
-    hasToolbar: !!document.querySelector('.yh-olap-fbtn'),
-    dsOptions: [...document.querySelectorAll('.yh-olap-fsel option')].length,
-    schemaNodes: document.querySelectorAll('.yh-olap-ltree .yh-olap-node').length,
+    hasChat: !!document.querySelector('.yh-olap-chat'),
+    rightbarText: (document.querySelector('[data-slot="rightbar"]') || {}).innerText || '',
+    rightbarOlap: !!document.querySelector('[data-slot="rightbar"] .yh-olap-panel'),
   }
+  // 点击左侧栏入口 → 等工作台挂载
+  if (out.entry && !out.hasPanel) {
+    const b = [...document.querySelectorAll('button')].find(x => x.getAttribute('aria-label') === 'OLAP 工作台')
+    if (b) b.click()
+    await new Promise(r => setTimeout(r, 2200))
+  }
+  out.hasPanel = !!document.querySelector('[data-yh-olap-root]')
+  out.hasCm = !!document.querySelector('.cm-editor')
+  out.hasChat = !!document.querySelector('.yh-olap-chat')
+  out.hasTopbar = !!document.querySelector('.yh-olap-topbar')
+  out.dsOptions = [...document.querySelectorAll('.yh-olap-fsel option')].length
   const base = out.transport || ''
   if (base) {
     try {
-      const r = await fetch(base + '/api/yh-olap/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ method: 'olap.mode.get', args: { sessionId: '' } }), credentials: 'omit' })
+      const r = await fetch(base + '/api/yh-olap/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ method: 'chat.bootstrap', args: { workbenchId: 'default' } }), credentials: 'omit' })
       out.rpcStatus = r.status
       out.rpcBody = await r.text()
     } catch (e) { out.rpcError = String(e && e.message) }
@@ -64,22 +76,21 @@ const info = await evaluate(`(async () => {
   return out
 })()`)
 const v = info && info.value ? info.value : {}
+check('页面 origin = dsh-app://app', String(v.origin || '') === 'dsh-app://app', String(v.origin))
 check('页面无 Failed to load plugins', v.failedText !== true, String(v.failedText))
 check('boot graph 含插件 client 行', v.pluginRow === true, 'entries 里没有 dsh-yh-olap-workstation')
 check('transport.streamBaseUrl 可用', !!v.transport, String(v.transport))
 check('桌面 origin RPC 返回 200', v.rpcStatus === 200, 'status=' + v.rpcStatus + ' err=' + (v.rpcError || ''))
 check('桌面 origin RPC 业务 ok', /"ok":true/.test(String(v.rpcBody || '')), String(v.rpcBody || '').slice(0, 120))
-if (v.hasPanel) {
-  check('OLAP 面板已挂载', true)
-  check('CodeMirror 已挂载', v.hasCm === true, '找不到 .cm-editor')
-  check('面板工具栏渲染', v.hasToolbar === true)
-  check('客户端 RPC 已拉到数据源（桌面 CORS 实证）', Number(v.dsOptions) > 0, 'dsOptions=' + v.dsOptions)
-  check('客户端 RPC 已拉到库表（桌面 CORS 实证）', Number(v.schemaNodes) > 0, 'schemaNodes=' + v.schemaNodes)
-} else if (String(v.rightbarText || '').trim()) {
-  check('右侧栏引导页含 OLAP 工具卡', String(v.rightbarText || '').includes('OLAP 查询'), String(v.rightbarText || '').slice(0, 160))
-} else {
-  SKIP.push('右侧栏当前收起 / 无会话表面：跳过引导页卡片检查（展开右侧栏后可复跑）')
-}
+check('左侧栏有「OLAP 工作台」入口', v.entry === true, '找不到 aria-label=OLAP 工作台 的入口')
+check('点击后 main 工作台挂载', v.hasPanel === true, '找不到 [data-yh-olap-root]')
+check('CodeMirror 已挂载', v.hasCm === true, '找不到 .cm-editor')
+check('右侧助手对话已挂载', v.hasChat === true, '找不到 .yh-olap-chat')
+check('工作台顶栏已挂载', v.hasTopbar === true, '找不到 .yh-olap-topbar')
+check('数据源列表已拉到（桌面 CORS 实证）', Number(v.dsOptions) > 0, 'dsOptions=' + v.dsOptions)
+check('右侧栏没有 OLAP 面板', v.rightbarOlap !== true, '右侧栏仍出现 .yh-olap-panel')
+check('右侧栏引导页不再有 OLAP 工卡', String(v.rightbarText || '').indexOf('OLAP 查询') < 0, String(v.rightbarText || '').slice(0, 160))
+
 console.log('desktop-check: origin=' + v.origin + '  PASS=' + PASS.length + ' FAIL=' + FAIL.length + ' SKIP=' + SKIP.length)
 for (const p of PASS) console.log('  PASS  ' + p)
 for (const f of FAIL) console.log('  FAIL  ' + f)
