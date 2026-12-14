@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rm, writeFile, copyFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
-import { join } from 'node:path'
+import { delimiter, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const REPO = fileURLToPath(new URL('..', import.meta.url)).replace(/\/$/, '')
@@ -19,6 +19,30 @@ const PORT = 5292
 const BASE = 'http://127.0.0.1:' + PORT
 const RPC_HEADERS = { 'content-type': 'application/json', 'x-yh-olap-rpc': '1' }
 const TAG = 'agent-runtime'
+// fake LLM 每次模型请求落一行 JSON（模型切换 / 工具收窄断言用），放在隔离 HOME 下。
+const FAKE_LOG = join(HOME, 'fake-llm-calls.jsonl')
+
+// DSH 0.3.0 认证：dsh 启动后 stdout 打印 "?token=<TOKEN>"，GET 该 URL 返回 303 +
+// Set-Cookie: dsh-auth-<authority-hash>=…；之后所有 /api/* 都必须带这个 cookie
+// （无 cookie → 401）。Node 内置 fetch 不保存 cookie，所以手动解析 303 的 set-cookie，
+// 后续请求放进 cookie 请求头。
+let authCookie = ''
+// 最近一次启动进程的 stdout/stderr（模型切换失败等会 console.error 到这里）。
+let serverOutput = ''
+
+// dsh CLI 不在 PATH 是常态（0.3.0 可能装在临时目录）：DSH_BIN > PATH > 常见安装位置。
+function resolveDshBin() {
+  if (process.env.DSH_BIN) return process.env.DSH_BIN
+  for (const dir of String(process.env.PATH || '').split(delimiter)) {
+    if (!dir) continue
+    const cand = join(dir, 'dsh')
+    if (existsSync(cand)) return cand
+  }
+  const cands = ['/tmp/dsh030/node_modules/.bin/dsh', join(homedir(), '.local/bin/dsh'), '/usr/local/bin/dsh']
+  for (const cand of cands) if (existsSync(cand)) return cand
+  throw new Error('找不到 dsh CLI：设 DSH_BIN=/path/to/dsh（0.3.0 实测 /tmp/dsh030/node_modules/.bin/dsh）')
+}
+const DSH_BIN = resolveDshBin()
 
 let passed = 0
 let failed = 0
@@ -27,20 +51,26 @@ function bad(name, detail) { failed++; console.log('  FAIL  ' + name + (detail ?
 function assert(cond, name, detail) { if (cond) ok(name); else bad(name, detail) }
 function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms) }) }
 
+function authHeaders() {
+  const headers = Object.assign({}, RPC_HEADERS)
+  if (authCookie) headers.cookie = authCookie
+  return headers
+}
+
 async function rpc(method, args) {
-  const res = await fetch(BASE + '/api/yh-olap/rpc', { method: 'POST', headers: RPC_HEADERS, body: JSON.stringify({ method: method, args: args || {} }) })
+  const res = await fetch(BASE + '/api/yh-olap/rpc', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ method: method, args: args || {} }) })
   const body = await res.json()
   return { status: res.status, body: body }
 }
 
 async function ack(id, data) {
-  const res = await fetch(BASE + '/api/yh-olap/chat/ack', { method: 'POST', headers: RPC_HEADERS, body: JSON.stringify({ id: id, ok: true, data: data || {}, error: '' }) })
+  const res = await fetch(BASE + '/api/yh-olap/chat/ack', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ id: id, ok: true, data: data || {}, error: '' }) })
   return res.json()
 }
 
 async function runChat(tabId, message) {
   const res = await fetch(BASE + '/api/yh-olap/chat', {
-    method: 'POST', headers: RPC_HEADERS,
+    method: 'POST', headers: authHeaders(),
     body: JSON.stringify({ workbenchId: 'default', tabId: String(tabId), message: message, state: { activeTab: tabId, tabs: [{ id: tabId, name: 'Tab' + tabId, engine: '2', dsId: 2, sql: 'select 1' }] } }),
   })
   if (!res.ok || !res.body) throw new Error('chat HTTP ' + res.status)
@@ -70,22 +100,32 @@ async function runChat(tabId, message) {
   return events
 }
 
-async function waitToken(logPath, child) {
+async function waitToken(getOutput, child) {
   for (let i = 0; i < 120; i++) {
     if (child && child.exitCode !== null) break
-    try {
-      const text = await readFile(logPath, 'utf8')
-      const m = text.match(/token=([A-Za-z0-9_-]+)/)
-      if (m) return m[1]
-    } catch (e) { /* not created yet */ }
+    const m = getOutput().match(/token=([A-Za-z0-9_-]+)/)
+    if (m) return m[1]
     await sleep(250)
   }
   return ''
 }
 
+// GET /?token=… → 303 + Set-Cookie dsh-auth-<hash>=…；把这个 cookie 记下来给后续请求用。
+async function exchangeToken(token) {
+  const res = await fetch(BASE + '/?token=' + encodeURIComponent(token), { redirect: 'manual' })
+  if (res.status !== 303) throw new Error('token 交换期望 303，实际 ' + res.status)
+  const list = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('set-cookie') || '']
+  for (const raw of list) {
+    const m = /^(dsh-auth-[^=;\s]+=[^;]+)/.exec(String(raw || ''))
+    if (m) return m[1]
+  }
+  throw new Error('token 交换没有返回 dsh-auth cookie')
+}
+
 async function setupProfile() {
   await rm(HOME, { recursive: true, force: true })
   await rm(WS, { recursive: true, force: true })
+  await rm(FAKE_LOG, { force: true })
   await mkdir(join(HOME, 'profiles', PROFILE), { recursive: true })
   await mkdir(join(HOME, 'storages'), { recursive: true })
   await mkdir(WS, { recursive: true })
@@ -115,16 +155,30 @@ async function setupProfile() {
 }
 
 async function startServer() {
-  const child = spawn('dsh', ['--profile', PROFILE, '--port', String(PORT), '--no-open'], {
-    env: Object.assign({}, process.env, { DSH_HOME: HOME, YH_OLAP_WORKSPACE_ROOT: WS, YH_OLAP_FAKE_LLM: '1' }),
+  authCookie = ''
+  serverOutput = ''
+  const child = spawn(DSH_BIN, ['--profile', PROFILE, '--port', String(PORT), '--no-open'], {
+    env: Object.assign({}, process.env, { DSH_HOME: HOME, YH_OLAP_WORKSPACE_ROOT: WS, YH_OLAP_FAKE_LLM: '1', YH_OLAP_FAKE_LLM_LOG: FAKE_LOG }),
     stdio: ['ignore', 'pipe', 'pipe'],
   })
   let out = ''
-  child.stdout.on('data', function (d) { out += String(d) })
-  child.stderr.on('data', function (d) { out += String(d) })
+  child.stdout.on('data', function (d) { out += String(d); serverOutput += String(d) })
+  child.stderr.on('data', function (d) { out += String(d); serverOutput += String(d) })
+  const token = await waitToken(function () { return out }, child)
+  if (!token) throw new Error('等不到 dsh 启动 token；输出：' + out.slice(-1200))
+  authCookie = await exchangeToken(token)
   for (let i = 0; i < 120; i++) {
-    try { const res = await fetch(BASE + '/api/yh-olap/rpc', { method: 'POST', headers: RPC_HEADERS, body: JSON.stringify({ method: 'no.such.method', args: {} }) }); if (res.status === 404) return child } catch (e) { /* retry */ }
     if (child.exitCode !== null) break
+    let status = 0
+    let text = ''
+    try {
+      const res = await fetch(BASE + '/api/yh-olap/rpc', { method: 'POST', headers: authHeaders(), body: JSON.stringify({ method: 'no.such.method', args: {} }) })
+      status = res.status
+      text = await res.text()
+    } catch (e) { /* 连接还没起来，继续等 */ }
+    // 401 = 认证 cookie 没被接受；404 但 body 不是插件处理器（"not found"）= 插件路由还没挂上。
+    if (status === 401) throw new Error('认证 cookie 被拒绝（401）')
+    if (status === 404 && text.indexOf('no handler') >= 0) return child
     await sleep(250)
   }
   throw new Error('server not ready; output: ' + out.slice(-1200))
@@ -157,6 +211,15 @@ async function listSessionDirs() {
   return out.sort()
 }
 
+// fake LLM 记录的模型请求（provider/model/tools）；文件不存在时返回空数组。
+async function readFakeCalls() {
+  let text = ''
+  try { text = await readFile(FAKE_LOG, 'utf8') } catch (e) { return [] }
+  return text.split('\n').filter(Boolean).map(function (line) {
+    try { return JSON.parse(line) } catch (e) { return null }
+  }).filter(Boolean)
+}
+
 async function main() {
   console.log('== setup isolated profile ==')
   await setupProfile()
@@ -176,6 +239,18 @@ async function main() {
     assert(!!end1 && end1.message && /假模型回复：第1轮/.test(end1.message.text), '助手拿到模型文本', end1 && end1.message && end1.message.text)
     assert(end1.message.tools && end1.message.tools.length === 1, 'done 消息带工具摘要')
     assert(!ev1.find(function (e) { return e.type === 'error' }), '无 error 事件')
+
+    // 工具收窄：隐藏 Agent 的模型请求只能看到工作台 4 个工具（coding/bash/MCP 全被 deny）。
+    const WORKBENCH_TOOLS = ['read_workspace', 'write_sql', 'run_sql', 'list_metadata']
+    const calls1 = await readFakeCalls()
+    const agentCalls1 = calls1.filter(function (c) { return Array.isArray(c.tools) && c.tools.length > 0 })
+    const firstTools = agentCalls1.length ? agentCalls1[0].tools.slice().sort() : []
+    assert(agentCalls1.length > 0, 'fake LLM 记录到 Agent 模型请求', String(calls1.length))
+    assert(
+      firstTools.length === WORKBENCH_TOOLS.length && WORKBENCH_TOOLS.slice().sort().every(function (n) { return firstTools.indexOf(n) >= 0 }),
+      '工具收窄：模型只看到工作台 4 个工具',
+      JSON.stringify(firstTools),
+    )
 
     const boot1b = await rpc('chat.bootstrap', { workbenchId: 'default', tabId: '1' })
     assert(boot1b.body.messages.length === 2, 'tab1 历史从 DSH Session 恢复（2 条）', String(boot1b.body.messages.length))
@@ -220,8 +295,26 @@ async function main() {
     const end4 = ev4.find(function (e) { return e.type === 'done' })
     assert(!!end4 && /假模型回复：第3轮/.test(end4.message.text), '重启后继续对话', end4 && end4.message && end4.message.text)
 
+    // 模型切换：工作台选择 fake provider/model 后，下一轮 Agent 模型请求必须用新 route
+    //（0.3.0 唯一有效路径 agent.model.select；旧的 agent/request 覆盖已删除）。
+    const beforeSwitch = (await readFakeCalls()).length
+    const sel = await rpc('chat.selectModel', { workbenchId: 'default', provider: 'yh-olap-fake', model: 'fake-selected' })
+    assert(sel.body && sel.body.ok === true, 'chat.selectModel 接受 fake provider/model', JSON.stringify(sel.body).slice(0, 200))
+    const ev5 = await runChat(1, '换模型后再回答一次')
+    const end5 = ev5.find(function (e) { return e.type === 'done' })
+    assert(!!end5 && /假模型回复：第4轮/.test(end5.message.text), '换模型后的回合拿到回复', end5 && end5.message && end5.message.text)
+    assert(!ev5.find(function (e) { return e.type === 'error' }), '换模型回合无 error 事件')
+    const switched = (await readFakeCalls()).slice(beforeSwitch)
+    const switchedAgentCalls = switched.filter(function (c) { return Array.isArray(c.tools) && c.tools.length > 0 })
+    assert(
+      switchedAgentCalls.length > 0 && switchedAgentCalls.every(function (c) { return c.provider === 'yh-olap-fake' && c.model === 'fake-selected' }),
+      'agent.model.select 生效：下一轮模型请求用新 provider/model',
+      JSON.stringify(switchedAgentCalls.map(function (c) { return c.provider + '/' + c.model })),
+    )
+
     const logText = await readFile(join(HOME, 'dsh.log'), 'utf8').catch(function () { return '' })
     assert(logText.indexOf('agent chat route failed') < 0, 'Host 无 agent 运行异常')
+    assert(serverOutput.indexOf('工作台模型切换失败') < 0, '模型切换过程无 select 异常日志', serverOutput.slice(-600))
   } finally {
     await stopServer(child)
   }

@@ -1,4 +1,5 @@
-// test/tool-case-0.2.0.mjs —— 工作台助手工具的 **真实 DSH 0.2.x 校验器** 用例
+// test/tool-case-0.2.0.mjs —— 工作台助手工具的 **真实 DSH 校验器** 用例
+// （0.3.0 起优先用 /tmp/dsh030 的 dsh-tools；找不到再回退系统安装）
 //
 // 旧版校验的是全局 `olap` 模型工具；2.0 起助手工具由插件自己执行、不注册到 ctx.tools，
 // 因此这里改为校验：
@@ -22,6 +23,10 @@ const REPO = dirname(dirname(fileURLToPath(import.meta.url)))
 
 function resolveDshPkgsDir() {
   if (process.env.DSH_ROOT) return join(process.env.DSH_ROOT, 'node_modules/@deepseek-ai')
+  // DSH 0.3.0 优先：本轮实测的 0.3.0-rc.1 临时安装（校验器口径与运行时一致）。
+  const dsh030 = process.env.DSH030_ROOT || '/tmp/dsh030'
+  const preferred = join(dsh030, 'node_modules/@deepseek-ai')
+  if (existsSync(join(preferred, 'dsh-tools/package.json'))) return preferred
   const bin = process.env.DSH_BIN || 'dsh'
   try {
     const which = execSync(`command -v ${bin}`, { encoding: 'utf8' }).trim()
@@ -41,8 +46,12 @@ function resolveDshPkgsDir() {
 }
 
 const DSH = resolveDshPkgsDir()
-const dshPkgDir = dirname(dirname(DSH))
-const dshVer = JSON.parse(readFileSync(join(dshPkgDir, 'package.json'), 'utf8')).version
+// 版本要读 @deepseek-ai/dsh 包本身；DSH 包目录的上一层可能是包装工程（如 /tmp/dsh030@1.0.0）。
+function readInstalledDshVersion(pkgsDir) {
+  try { return JSON.parse(readFileSync(join(pkgsDir, 'dsh/package.json'), 'utf8')).version } catch (e) { /* fall through */ }
+  try { return JSON.parse(readFileSync(join(dirname(dirname(pkgsDir)), 'package.json'), 'utf8')).version } catch (e) { return '?' }
+}
+const dshVer = readInstalledDshVersion(DSH)
 console.log('# DSH 运行时包目录 = ' + DSH + '（dsh@' + dshVer + '）')
 
 const out = []
@@ -168,7 +177,7 @@ const { TOOL_DEFS, checkReadOnly } = await import(pathToFileURL(REPO + '/plugin/
 for (const def of TOOL_DEFS) {
   try {
     T.assertSupportedJsonSchema(def.parameters)
-    pass('schema 被 0.2.x 断言器接受：' + def.name)
+    pass('schema 被真实 DSH 断言器接受：' + def.name)
   } catch (e) {
     fail('schema 被拒：' + def.name, String(e && e.message))
   }

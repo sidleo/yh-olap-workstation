@@ -45,13 +45,15 @@ async function readSse(res, onEvent, signal) {
   }
 }
 
+// ack / chat / stop 三个 fetch 都走同源相对路径并默认带凭据：
+// 0.3.0 web 模式缺 dsh-auth cookie 会 401，桌面由 dsh-app:// 协议代理注入认证。
 async function postAck(id, ok, data, error) {
   try {
     await fetch(chatAckUrl(), {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-yh-olap-rpc': '1' },
       body: JSON.stringify({ id: id, ok: ok, data: data || {}, error: error || '' }),
-      credentials: 'omit',
+      credentials: 'same-origin',
       cache: 'no-store',
     })
   } catch (e) { /* host 会超时，工具结果里会体现 */ }
@@ -236,7 +238,7 @@ export function useChatController(opts) {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'x-yh-olap-rpc': '1' },
         body: JSON.stringify({ workbenchId: sid, tabId: tabId, message: message, state: getState ? getState() : {} }),
-        credentials: 'omit',
+        credentials: 'same-origin',
         cache: 'no-store',
         signal: ac.signal,
       })
@@ -277,7 +279,7 @@ export function useChatController(opts) {
     try {
       await fetch(chatStopUrl(), {
         method: 'POST', headers: { 'content-type': 'application/json', 'x-yh-olap-rpc': '1' },
-        body: JSON.stringify({ workbenchId: sid }), credentials: 'omit', cache: 'no-store',
+        body: JSON.stringify({ workbenchId: sid }), credentials: 'same-origin', cache: 'no-store',
       })
     } catch (e) { /* ignore */ }
   }, [sid])

@@ -17,7 +17,7 @@ VHOME="${YH_CHAT_HOME:-$TMPBASE/yh-olap-chat-home}"
 VWS="${YH_CHAT_WS:-$TMPBASE/yh-olap-chat-ws}"
 PROFILE="yh-olap-chat"
 PORT="${PORT:-5288}"
-DSH_BIN="${DSH_BIN:-dsh}"
+DSH_BIN="${DSH_BIN:-}"
 PNPM_BIN="${PNPM_BIN:-pnpm}"
 BASE="http://127.0.0.1:${PORT}"
 LOG="$VHOME/dsh.log"
@@ -31,6 +31,20 @@ cleanup() {
   rm -rf "$VHOME" "$VWS"
 }
 trap cleanup EXIT
+
+# DSH 0.3.0 CLI 不一定在 PATH：DSH_BIN > PATH > 常见安装位置。
+resolve_dsh_bin() {
+  if [ -n "${DSH_BIN:-}" ]; then
+    if command -v "${DSH_BIN}" >/dev/null 2>&1; then return 0; fi
+    echo "  WARN  DSH_BIN=${DSH_BIN} 不可执行，改从 PATH / 常见位置查找"
+  fi
+  if command -v dsh >/dev/null 2>&1; then DSH_BIN="$(command -v dsh)"; return 0; fi
+  for cand in /tmp/dsh030/node_modules/.bin/dsh "${HOME}/.local/bin/dsh" /usr/local/bin/dsh; do
+    if [ -x "${cand}" ]; then DSH_BIN="${cand}"; return 0; fi
+  done
+  return 1
+}
+resolve_dsh_bin || { echo "找不到 dsh CLI（设 DSH_BIN=/path/to/dsh）"; exit 2; }
 
 command -v ego-browser >/dev/null 2>&1 || { echo "缺 ego-browser"; exit 2; }
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then echo "端口 ${PORT} 已被占用（换 PORT=...）"; exit 2; fi
@@ -71,8 +85,13 @@ for _ in $(seq 1 80); do
   [ -n "$TOKEN" ] && break
   sleep 0.5
 done
-[ -n "$TOKEN" ] || { echo "实例未就绪（见 $LOG）"; exit 2; }
+[ -n "$TOKEN" ] || { echo "实例未就绪（见 ${LOG}）"; exit 2; }
 echo "[chat] 实例已启动 port=${PORT}"
+
+# DSH 0.3.0 认证：token 换 dsh-auth cookie，后面 curl 调 /api/* 要带它（无 cookie → 401）。
+JAR="$VHOME/cookies.txt"; rm -f "$JAR"
+EXCH="$(curl -s -o /dev/null -w '%{http_code}' -c "$JAR" "$BASE/?token=$TOKEN")"
+[ "$EXCH" = "303" ] || { echo "token 换 cookie 失败（${EXCH}）"; exit 2; }
 
 OUT="$VHOME/browser.log"
 ego-browser nodejs >"$OUT" 2>&1 <<EOF
@@ -130,7 +149,7 @@ else
   echo "  FAIL  助手未完成或有错误"; exit 1
 fi
 if echo "$J" | grep -q '"tools":\[[^]]'; then echo "  PASS  工具调用可见"; else echo "  WARN  本轮没有工具行（模型可能直接回答）"; fi
-BOOT="$(curl -s -X POST "http://127.0.0.1:${PORT}/api/yh-olap/rpc" -H 'content-type: application/json' -H 'x-yh-olap-rpc: 1' -d '{"method":"chat.bootstrap","args":{"workbenchId":"default","tabId":"1"}}')"
+BOOT="$(curl -s -b "$JAR" -X POST "http://127.0.0.1:${PORT}/api/yh-olap/rpc" -H 'content-type: application/json' -H 'x-yh-olap-rpc: 1' -d '{"method":"chat.bootstrap","args":{"workbenchId":"default","tabId":"1"}}')"
 MSG_COUNT="$(printf '%s' "$BOOT" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(len(d.get("messages") or []))' 2>/dev/null || echo 0)"
 if [ "${MSG_COUNT}" -ge 2 ]; then echo "  PASS  对话历史可恢复（${MSG_COUNT} 条，来自隐藏 DSH Session）"; else echo "  FAIL  对话历史未恢复（messages=${MSG_COUNT}）"; exit 1; fi
 echo "  ALL PASS"

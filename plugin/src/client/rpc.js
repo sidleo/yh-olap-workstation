@@ -1,47 +1,36 @@
 // Host RPC / SSE 客户端基址。
 //
-// 桌面 App（Electron）的页面 origin 是 dsh-app://app，不能用相对路径（会解析到
-// dsh-app://app/api/... → 404），必须用 __DSH_TRANSPORT__.streamBaseUrl 的绝对地址；
-// Host 侧对白名单 Origin 回 CORS 头（见 host.js corsHeadersFor）。
-// Web 浏览器直开时 streamBaseUrl 可能没有，回退同源相对路径。
-
-function transportBase() {
-  try {
-    const t = typeof window !== 'undefined' ? window.__DSH_TRANSPORT__ : null
-    if (t && typeof t.streamBaseUrl === 'string' && t.streamBaseUrl) return t.streamBaseUrl.replace(/\/+$/, '')
-  } catch (e) { /* ignore */ }
-  return ''
-}
-
-export function apiUrl(path) {
-  const base = transportBase()
-  return base ? base + path : path
-}
+// 一律用同源相对路径 /api/yh-olap/...：
+// - web 模式：页面与 Host 同源，相对路径直连，并自动带上 dsh-auth cookie（0.3.0 认证）；
+// - 桌面 App：dsh-app://app 页面由桌面协议把同源相对路径代理到本机 Host 并注入认证。
+// 不要再用 window.__DSH_TRANSPORT__.streamBaseUrl 之类的绝对基址：0.3.0 桌面页面
+// origin 是 dsh-app://app，绝对 http 跨源请求会被认证/信任围栏拒绝（Failed to fetch）。
+// Host 侧仍有 Origin / Host / x-yh-olap-rpc 校验（见 host.js），不要绕过。
 
 export function rpcUrl() {
-  return apiUrl('/api/yh-olap/rpc')
+  return '/api/yh-olap/rpc'
 }
 
 export function chatUrl() {
-  return apiUrl('/api/yh-olap/chat')
+  return '/api/yh-olap/chat'
 }
 
 export function chatAckUrl() {
-  return apiUrl('/api/yh-olap/chat/ack')
+  return '/api/yh-olap/chat/ack'
 }
 
 export function chatStopUrl() {
-  return apiUrl('/api/yh-olap/chat/stop')
+  return '/api/yh-olap/chat/stop'
 }
 
 export function callHost(method, args) {
-  let url
-  try { url = rpcUrl() } catch (e) { url = '/api/yh-olap/rpc' }
-  return fetch(url, {
+  return fetch(rpcUrl(), {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-yh-olap-rpc': '1' },
     body: JSON.stringify({ method: method, args: args === undefined ? {} : args }),
-    credentials: 'omit',
+    // 同源默认携带凭据：web 模式必须带 dsh-auth cookie（credentials:'omit' 会 401），
+    // 桌面由协议代理注入认证。
+    credentials: 'same-origin',
     cache: 'no-store',
   }).then(function (r) {
     return r.json()

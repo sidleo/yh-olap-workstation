@@ -1,6 +1,6 @@
 {
   "name": "dsh-yh-olap-workstation",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "yh-olap 独立工作台：左侧栏入口 + main 全局面板，SQL 编辑/执行/结果与右侧 AI 助手（不依赖 DSH 会话）。",
   "type": "module",
   "main": "./src/host.js",
@@ -65,6 +65,6 @@
   "author": "sidleo",
   "engines": {
     "node": ">=20",
-    "dsh": ">=0.2.1-rc.5 <0.3.0"
+    "dsh": "^0.3.0-rc.1"
   }
 }

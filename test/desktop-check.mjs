@@ -5,8 +5,8 @@
 //       origin），会点击左侧入口挂载工作台，首次可能触发一次旧工作区迁移（属于预期行为，
 //       不是纯只读）。验证：
 //   A) 页面没有「Failed to load plugins」/ 插件 entry 在 __DSH_BOOT__ 中；
-//   B) 桌面 origin（dsh-app://app）下 fetch(streamBaseUrl + '/api/yh-olap/rpc') 真的能拿到
-//      {ok:true} —— 这是 CORS + 绝对基址修复的核心证据；
+//   B) 桌面 origin（dsh-app://app）下 fetch('/api/yh-olap/rpc')（同源相对路径，由桌面协议
+//      代理到本机 Host 并注入认证）真的能拿到 {ok:true} —— 这是 0.3.0 同源代理修复的核心证据；
 //   C) 左侧栏出现「OLAP 工作台」入口；点击后 main 全局面板挂载（CM/助手/顶栏），右侧栏无 OLAP。
 //
 // 用法：node test/desktop-check.mjs          # 默认 CDP 9222
@@ -46,7 +46,6 @@ const info = await evaluate(`(async () => {
     hasBoot: !!window.__DSH_BOOT__,
     pluginRow: rows.includes('dsh-yh-olap-workstation'),
     failedText: (document.body.innerText || '').includes('Failed to load plugins'),
-    transport: (window.__DSH_TRANSPORT__ && window.__DSH_TRANSPORT__.streamBaseUrl) || '',
     entry: !!document.querySelector('button[aria-label="OLAP 工作台"]'),
     hasPanel: !!document.querySelector('[data-yh-olap-root]'),
     hasCm: !!document.querySelector('.cm-editor'),
@@ -65,29 +64,26 @@ const info = await evaluate(`(async () => {
   out.hasChat = !!document.querySelector('.yh-olap-chat')
   out.hasTopbar = !!document.querySelector('.yh-olap-topbar')
   out.dsOptions = [...document.querySelectorAll('.yh-olap-fsel option')].length
-  const base = out.transport || ''
-  if (base) {
-    try {
-      const r = await fetch(base + '/api/yh-olap/rpc', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ method: 'chat.bootstrap', args: { workbenchId: 'default' } }), credentials: 'omit' })
-      out.rpcStatus = r.status
-      out.rpcBody = await r.text()
-    } catch (e) { out.rpcError = String(e && e.message) }
-  }
+  // 同源相对路径：桌面协议把 dsh-app://app/api/... 代理到本机 Host 并注入认证。
+  try {
+    const r = await fetch('/api/yh-olap/rpc', { method: 'POST', headers: { 'content-type': 'application/json', 'x-yh-olap-rpc': '1' }, body: JSON.stringify({ method: 'chat.bootstrap', args: { workbenchId: 'default' } }) })
+    out.rpcStatus = r.status
+    out.rpcBody = await r.text()
+  } catch (e) { out.rpcError = String(e && e.message) }
   return out
 })()`)
 const v = info && info.value ? info.value : {}
 check('页面 origin = dsh-app://app', String(v.origin || '') === 'dsh-app://app', String(v.origin))
 check('页面无 Failed to load plugins', v.failedText !== true, String(v.failedText))
 check('boot graph 含插件 client 行', v.pluginRow === true, 'entries 里没有 dsh-yh-olap-workstation')
-check('transport.streamBaseUrl 可用', !!v.transport, String(v.transport))
-check('桌面 origin RPC 返回 200', v.rpcStatus === 200, 'status=' + v.rpcStatus + ' err=' + (v.rpcError || ''))
-check('桌面 origin RPC 业务 ok', /"ok":true/.test(String(v.rpcBody || '')), String(v.rpcBody || '').slice(0, 120))
+check('桌面同源相对路径 RPC 返回 200', v.rpcStatus === 200, 'status=' + v.rpcStatus + ' err=' + (v.rpcError || ''))
+check('桌面同源 RPC 业务 ok', /"ok":true/.test(String(v.rpcBody || '')), String(v.rpcBody || '').slice(0, 120))
 check('左侧栏有「OLAP 工作台」入口', v.entry === true, '找不到 aria-label=OLAP 工作台 的入口')
 check('点击后 main 工作台挂载', v.hasPanel === true, '找不到 [data-yh-olap-root]')
 check('CodeMirror 已挂载', v.hasCm === true, '找不到 .cm-editor')
 check('右侧助手对话已挂载', v.hasChat === true, '找不到 .yh-olap-chat')
 check('工作台顶栏已挂载', v.hasTopbar === true, '找不到 .yh-olap-topbar')
-check('数据源列表已拉到（桌面 CORS 实证）', Number(v.dsOptions) > 0, 'dsOptions=' + v.dsOptions)
+check('数据源列表已拉到（桌面同源代理实证）', Number(v.dsOptions) > 0, 'dsOptions=' + v.dsOptions)
 check('右侧栏没有 OLAP 面板', v.rightbarOlap !== true, '右侧栏仍出现 .yh-olap-panel')
 check('右侧栏引导页不再有 OLAP 工卡', String(v.rightbarText || '').indexOf('OLAP 查询') < 0, String(v.rightbarText || '').slice(0, 160))
 

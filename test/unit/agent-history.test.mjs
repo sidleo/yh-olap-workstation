@@ -25,6 +25,25 @@ test('空文本 assistant 不进入历史', function () {
   assert.deepEqual(out, [])
 })
 
+test('按 source.kind=runtime-context 跳过 0.3.0 注入的上下文消息', function () {
+  const out = toHistory([
+    { id: 'rc1', role: 'user', source: { kind: 'runtime-context' }, content: [{ type: 'text', text: '<system-reminder>\nYour current session: sandbox workspace-write, cwd /tmp\n</system-reminder>' }] },
+    { id: 'u5', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '查一下今天的销售' }] },
+  ])
+  assert.deepEqual(out, [{ id: 'u5', role: 'user', text: '查一下今天的销售' }])
+})
+
+test('真实用户提到 system-reminder 不被误杀', function () {
+  const out = toHistory([
+    { id: 'u6', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '解释一下 <system-reminder> 这个标记是什么意思' }] },
+    { id: 'u7', role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'system-reminder 是 DSH 注入的吗？' }] },
+  ])
+  assert.deepEqual(out, [
+    { id: 'u6', role: 'user', text: '解释一下 <system-reminder> 这个标记是什么意思' },
+    { id: 'u7', role: 'user', text: 'system-reminder 是 DSH 注入的吗？' },
+  ])
+})
+
 test('限制最近 200 条', function () {
   const rows = []
   for (let i = 0; i < 230; i++) rows.push({ id: 'u' + i, role: 'user', content: [{ type: 'text', text: 'm' + i }] })

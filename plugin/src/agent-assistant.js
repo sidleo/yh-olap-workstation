@@ -5,7 +5,9 @@
 //   受 DSH 持久化限制仍会落盘（用户已确认可接受）。
 // - 每标签一个 session；session id 记录在 default/settings.json 的 agents 映射中，重启可 resume。
 // - Agent 工具收窄为工作台 4 个工具（复用 assistant-tools 的只读/动作桥），
-//   系统提示词追加工作台提示；模型选择通过 agent/request waterfall 每轮读取 settings。
+//   系统提示词追加工作台提示；模型：创建/恢复时用 agentOptions 定初始 route，
+//   之后每轮用 agent.model.select() 更新（0.3.0 在 step 准备时固定 provider/model，
+//   agent/request 中途改动会被拒绝，不能再靠它覆盖模型）。
 // - 历史直接取 DSH session 的 deriveMessages（每标签独立、跨重启保留）。
 import { randomUUID } from 'node:crypto'
 
@@ -29,8 +31,11 @@ function toHistoryMessages(messages) {
   for (const m of Array.isArray(messages) ? messages.slice(-MAX_HISTORY) : []) {
     if (!m || (m.role !== 'user' && m.role !== 'assistant')) continue
     let text = textOfContent(m.content)
-    // DSH 的工作目录/沙箱 runtime context 是必需上下文，会作为 user 消息落进 session；
-    // 它不是用户说的话，恢复 UI 历史时跳过。
+    // DSH 的 runtime context（工作目录/沙箱/时间等必需上下文）是 user 消息，会落进 session；
+    // 它不是用户说的话，恢复 UI 历史时跳过：
+    // - 0.3.0 用 source.kind='runtime-context'（文本是 <system-reminder>…current session…）；
+    // - 旧文本前缀判断保留作兜底。
+    if (m.role === 'user' && m.source && m.source.kind === 'runtime-context') continue
     if (m.role === 'user' && /^(?:Current runtime context\.|当前运行时上下文)/.test(text)) continue
     if (m.role === 'user' && text.indexOf('[当前工作台]') === 0) {
       const cut = text.indexOf(STATE_MARKER)
@@ -74,6 +79,36 @@ export function createAgentAssistant(deps) {
     return settings && settings.model && settings.model.provider && settings.model.model ? settings.model : null
   }
 
+  /**
+   * 把工作台当前的模型选择应用到活着的 Agent（DSH 0.3.0 的 Agent Model API）。
+   * 模型在 step 准备时固定，唯一正确的切换途径是 agent.model.select()：
+   * 它只影响之后开始的 step（下一轮对话生效），等值调用是 no-op。
+   * @param {string} wid - 工作台 id
+   * @param {object} agent - 活的 DSH Agent（有 agent.model）
+   * @param {object} [loaded] - 已读出的 settings，省一次磁盘读
+   * @returns {Promise<{provider:string,model:string}|null>} 解析出的 route；无可用模型时 null
+   */
+  async function syncModel(wid, agent, loaded) {
+    let settings = loaded
+    if (!settings) {
+      try { settings = await deps.loadSettings(wid) } catch (e) { return null }
+    }
+    let route = null
+    try { route = await resolveSelectedRoute(ctx, selectedModel(settings)) } catch (e) { return null }
+    if (!route) return null
+    try {
+      const current = agent.model && typeof agent.model.current === 'function' ? agent.model.current() : null
+      // effort 省略 = 用适配器默认（与模型选择器的口径一致）。
+      if (!current || current.provider !== route.provider || current.model !== route.model) {
+        agent.model.select({ provider: route.provider, model: route.model })
+      }
+    } catch (e) {
+      // provider 不可用等：只影响本轮的模型偏好，按 DSH 默认继续，不中断对话。
+      console.error('[yh-olap] 工作台模型切换失败:', (e && e.stack) || e)
+    }
+    return route
+  }
+
   function newSessionId(wid, tabId) {
     return 'olap-wb-' + String(wid).replace(/[^a-zA-Z0-9._-]/g, '') + '-t' + String(tabId) + '-' + randomUUID().slice(0, 8)
   }
@@ -87,12 +122,15 @@ export function createAgentAssistant(deps) {
     } catch (e) { return false }
   }
 
-  function setupFor(wid) {
-    return async function setup(agentCtx) {
+  function setupFor() {
+    return async function setup(agentCtx, agent) {
       // 收窄工具：inherit 的全局/preset 工具全部 deny，只剩本插件注册的工具。
+      // 0.3.0 的 tools 服务没有 schemas()；列「当前 scope 可见的工具」用 getAll(agent)。
+      // deny 不能出现 PTC 程序入口 run_code（tools.restrict 会直接抛错，整条收窄失效）。
       try {
-        const inherited = (agentCtx.tools && typeof agentCtx.tools.schemas === 'function' ? agentCtx.tools.schemas() : []).map(function (t) { return t && t.name }).filter(Boolean)
-        if (inherited.length) agentCtx.tools.restrict({ deny: inherited })
+        const inherited = (agentCtx.tools && typeof agentCtx.tools.getAll === 'function' ? agentCtx.tools.getAll(agent) : []).map(function (t) { return t && t.name }).filter(Boolean)
+        const deny = inherited.filter(function (name) { return name !== 'run_code' })
+        if (deny.length) agentCtx.tools.restrict({ deny: deny })
       } catch (e) { /* 收窄失败时由调用方记录；不影响创建 */ }
       // 即使之后有全局/MCP 工具动态挂进来，也禁止工作台 Agent 执行工作台以外的工具。
       try {
@@ -128,18 +166,8 @@ export function createAgentAssistant(deps) {
         agentCtx.systemPrompt.section({ name: AGENT_PROMPT_SECTION, order: 0, complete: true, text: buildSystemPrompt({ hasWiki: false, readOnly: true }) })
         agentCtx.systemPrompt.suppressRuntimeContext()
       } catch (e) { /* ignore */ }
-      // 模型选择：每轮读取工作台 settings，覆盖 Agent 创建时的 route。
-      try {
-        agentCtx.on('agent/request', async function (payload, next) {
-          const base = await next()
-          try {
-            const settings = await deps.loadSettings(wid)
-            const route = await resolveSelectedRoute(ctx, selectedModel(settings))
-            if (!route) return base
-            return Object.assign({}, base, { provider: route.provider, model: route.model, maxTokens: base.maxTokens || MAX_TOKENS })
-          } catch (e) { return base }
-        })
-      } catch (e) { /* ignore */ }
+      // 模型选择不在这里做：0.3.0 在 step 准备时就固定 provider/model，agent/request
+      // 只允许原样保留三者，改了会拒绝整个 step。切换统一走 syncModel（agent.model.select）。
     }
   }
 
@@ -158,18 +186,21 @@ export function createAgentAssistant(deps) {
       let handle = null
       if (sessionId && await exists(sessionId)) {
         try {
-          handle = await agents.resume({ resumeSessionId: sessionId, agentOptions: options, setup: setupFor(wid) })
+          handle = await agents.resume({ resumeSessionId: sessionId, agentOptions: options, setup: setupFor() })
         } catch (e) { handle = null; sessionId = '' }
       }
       if (!handle) {
         sessionId = sessionId || newSessionId(wid, tabId)
-        handle = await agents.create({ sessionId: sessionId, meta: { origin: 'subagent' }, agentOptions: options, setup: setupFor(wid) })
+        handle = await agents.create({ sessionId: sessionId, meta: { origin: 'subagent' }, agentOptions: options, setup: setupFor() })
         // 重新读一次 settings 再合并，避免两个标签并发首聊时后写覆盖前一个映射。
         let latest = settings
         try { latest = await deps.loadSettings(wid) } catch (e) { latest = settings }
         const agentsMap = Object.assign({}, latest.agents || {}, { [String(tabId)]: { sessionId: sessionId, createdAt: Date.now() } })
         try { await deps.saveSettings(wid, { agents: agentsMap }) } catch (e) { /* ignore */ }
       }
+      // 恢复的 session 可能记录着别的模型：agentOptions 只定初始 route，
+      // 建好后对齐到 settings 当前选择（等值的 select 是 no-op）。
+      await syncModel(wid, handle.agent, settings)
       // 隐藏会话不需要自动标题（会额外打一次模型）；首建时写死标题即可抑制自动生成。
       try {
         const titleSvc = ctx.get('sessionTitle')
@@ -276,6 +307,17 @@ export function createAgentAssistant(deps) {
       var removeAbort = function () { try { if (abort && abort.signal) abort.signal.removeEventListener('abort', onAbort) } catch (e) { /* ignore */ } }
       const userText = buildStateBlock(cloneState(opts.state)) + STATE_MARKER + String(opts.message || '')
       const userMsg = { id: randomUUID(), role: 'user', content: [{ type: 'text', text: userText }], source: { kind: 'user' } }
+      // 每轮 followup 前对齐模型：工作台里刚换的模型从这一轮开始生效。
+      await syncModel(wid, agent)
+      // syncModel 打开了一个异步窗口：用户可能在此期间 stop（此时 agent 还 idle，
+      // onAbort 的 cancel 是 no-op），不要再落 followup，直接按中断返回。
+      // 外层 finally 仍会摘监听、清 turns。
+      if (abort && abort.signal && abort.signal.aborted) {
+        return {
+          assistantMsg: { id: randomUUID(), role: 'assistant', text: '（本轮回复已中断）', interrupted: true, at: new Date().toISOString() },
+          failed: '', interrupted: true, sessionId: sessionId,
+        }
+      }
       agent.followup(userMsg)
       await agent.whenIdle()
       const interrupted = !!(abort && abort.signal && abort.signal.aborted)

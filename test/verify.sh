@@ -4,7 +4,8 @@
 # 在**隔离 DSH_HOME + 临时 profile + 独立工作区**上启动真实实例，验证：
 #   1) 构建/静态检查/单测；
 #   2) profile 组合干净（无 skip、无 yh-data preset 劫持）；
-#   3) Host RPC（chat.bootstrap / ws.workspace.*）+ 桌面 App CORS 预检；
+#   3) DSH 0.3.0 认证（token → dsh-auth cookie）+ Host RPC（chat.bootstrap / ws.workspace.*）
+#      + 浏览器侧安全边界（Host / Origin / x-yh-olap-rpc）；
 #   4) Client boot graph 含插件；左侧栏入口 → main 全局面板挂载，CM/助手/树/工具栏就绪；
 #      右侧栏不再有 OLAP 引导卡或 tab；
 #   5) 编辑器写入 → 自动保存到隔离工作区 → 刷新恢复；
@@ -26,7 +27,7 @@ VHOME="${YH_VERIFY_HOME:-$TMPBASE/yh-olap-verify-home}"
 VWS="${YH_VERIFY_WS:-$TMPBASE/yh-olap-verify-ws}"
 PROFILE="yh-olap-verify"
 PORT="${PORT:-5275}"
-DSH_BIN="${DSH_BIN:-dsh}"
+DSH_BIN="${DSH_BIN:-}"
 PNPM_BIN="${PNPM_BIN:-pnpm}"
 BASE="http://127.0.0.1:${PORT}"
 BBASE="http://localhost:${PORT}"
@@ -41,6 +42,22 @@ ok() { PASS=$((PASS + 1)); printf '  PASS  %s\n' "$*"; }
 bad() { FAIL=$((FAIL + 1)); printf '  FAIL  %s\n' "$*"; }
 say() { printf '%s\n' "$*"; }
 head2() { printf '\n== %s ==\n' "$*"; }
+
+# DSH 0.3.0 CLI 不一定在 PATH（本轮实测 /tmp/dsh030/node_modules/.bin/dsh）：
+# DSH_BIN > PATH > 常见安装位置；都没有就尽早失败，避免后面用 "dsh" 空跑。
+resolve_dsh_bin() {
+  if [ -n "${DSH_BIN:-}" ]; then
+    if command -v "${DSH_BIN}" >/dev/null 2>&1; then return 0; fi
+    say "  WARN  DSH_BIN=${DSH_BIN} 不可执行，改从 PATH / 常见位置查找"
+  fi
+  if command -v dsh >/dev/null 2>&1; then DSH_BIN="$(command -v dsh)"; return 0; fi
+  for cand in /tmp/dsh030/node_modules/.bin/dsh "${HOME}/.local/bin/dsh" /usr/local/bin/dsh; do
+    if [ -x "${cand}" ]; then DSH_BIN="${cand}"; return 0; fi
+  done
+  return 1
+}
+if ! resolve_dsh_bin; then bad "找不到 dsh CLI（设 DSH_BIN=/path/to/dsh；0.3.0 实测 /tmp/dsh030/node_modules/.bin/dsh）"; exit 1; fi
+say "  dsh CLI = ${DSH_BIN}（$("${DSH_BIN}" --version 2>/dev/null || echo '?')）"
 
 DASH_PID=""
 cleanup() {
@@ -131,30 +148,52 @@ grep -q 'id: yh-olap-workstation' "$VHOME/dump.yml" && ok "插件 entry 在组�
 grep -q 'yh-data' "$VHOME/dump.yml" && bad "仍存在 yh-data preset（不应劫持主 profile）" || ok "无 yh-data preset 劫持"
 grep -q 'default: standard' "$VHOME/dump.yml" && ok "默认 preset 未被覆盖（standard）" || say "  WARN  未在 dump 中匹配到 default: standard（不同 profile 模板可能用别的默认）"
 
-# ---------- 4. Host RPC / CORS / 路由 ----------
-head2 "4. Host RPC / CORS / 路由"
+# ---------- 4. 认证 / Host RPC / 路由 ----------
+head2 "4. 认证 / Host RPC / 安全边界"
+# DSH 0.3.0 认证：无 token/cookie 的首页 401；GET "/?token=…" 返回 303 + Set-Cookie
+# dsh-auth-<authority-hash>=…；之后所有 /api/* 都要带这个 cookie（无 cookie → 401）。
+JAR="$VHOME/cookies.txt"; rm -f "$JAR"
+CODE_NO_TOKEN="$(curl -s -o /dev/null -w '%{http_code}' "$BASE/")"
+[ "$CODE_NO_TOKEN" = "401" ] && ok "无 token / 无 cookie 首页 401（鉴权生效）" || bad "无 token 首页期望 401（got ${CODE_NO_TOKEN}）"
+EXCH="$(curl -s -o /dev/null -w '%{http_code}' -c "$JAR" "$BASE/?token=$TOKEN")"
+[ "$EXCH" = "303" ] && ok "token 换 cookie（303）" || bad "token 交换期望 303（got ${EXCH}）"
 RPC_H=(-H 'content-type: application/json' -H 'x-yh-olap-rpc: 1')
-rpc() { curl -s -o "$VHOME/rpc.out" -w '%{http_code}' -X POST "$BASE/api/yh-olap/rpc" "${RPC_H[@]}" -d "$1"; }
+rpc() { curl -s -b "$JAR" -o "$VHOME/rpc.out" -w '%{http_code}' -X POST "$BASE/api/yh-olap/rpc" "${RPC_H[@]}" -d "$1"; }
+# 就绪探针：插件路由挂上后未知方法返回 404 JSON（body 含 "no handler"）；未挂上时
+# /api 前缀通道只回纯文本 "not found"，不能算就绪。
+for _ in $(seq 1 40); do
+  rpc '{"method":"no.such.method","args":{}}' >/dev/null 2>&1
+  grep -q 'no handler' "$VHOME/rpc.out" 2>/dev/null && break
+  sleep 0.25
+done
 CODE="$(rpc '{"method":"chat.bootstrap","args":{"workbenchId":"default"}}')"
 [ "$CODE" = "200" ] && grep -q '"ok":true' "$VHOME/rpc.out" && ok "chat.bootstrap → 200 ok" || bad "chat.bootstrap 异常（code=$CODE body=$(head -c 160 "$VHOME/rpc.out")）"
 CODE="$(rpc '{"method":"ws.workspace.list","args":{"workbenchId":"default"}}')"
 [ "$CODE" = "200" ] && grep -q '"ok":true' "$VHOME/rpc.out" && ok "ws.workspace.list → 200 ok" || bad "ws.workspace.list 异常（code=$CODE body=$(head -c 160 "$VHOME/rpc.out")）"
 CODE="$(rpc '{"method":"chat.clear","args":{"workbenchId":"default"}}')"
-[ "$CODE" = "200" ] && grep -q '"ok":true' "$VHOME/rpc.out" && ok "chat.clear → 200 ok" || bad "chat.clear 异常（code=$CODE）"
+[ "$CODE" = "200" ] && grep -q '"ok":true' "$VHOME/rpc.out" && ok "chat.clear → 200 ok" || bad "chat.clear 异常（code=${CODE}）"
 CODE="$(rpc '{"method":"olap.mode.get","args":{}}')"
 [ "$CODE" = "404" ] && ok "已删除的 olap.mode.get → 404" || bad "olap.mode.get 应已删除（got ${CODE}）"
 CODE="$(rpc '{"method":"no.such.method","args":{}}')"
 [ "$CODE" = "404" ] && ok "未知方法 → 404" || bad "未知方法应为 404（got ${CODE}）"
-CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/yh-olap/rpc" -H 'content-type: text/plain' -H 'x-yh-olap-rpc: 1' -H 'Origin: https://evil.example' --data-binary '{"method":"ws.workspace.save","args":{"kind":"sql","name":"csrf","content":"select 1"}}')"
+# 0.3.0 认证层在插件路由之前：无 cookie 的 API 请求直接 401（插件的头/Host 校验都到不了）。
+CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/yh-olap/rpc" -H 'content-type: application/json' -H 'x-yh-olap-rpc: 1' --data-binary '{"method":"chat.bootstrap","args":{}}')"
+[ "$CODE" = "401" ] && ok "无 cookie 的 RPC → 401（0.3.0 认证层）" || bad "无 cookie 的 RPC 期望 401（got ${CODE}）"
+# 以下都带 cookie，验证插件自己的浏览器侧授权边界仍然生效。
+CODE="$(curl -s -b "$JAR" -o /dev/null -w '%{http_code}' -X POST "$BASE/api/yh-olap/rpc" -H 'content-type: text/plain' -H 'x-yh-olap-rpc: 1' -H 'Origin: https://evil.example' --data-binary '{"method":"ws.workspace.save","args":{"kind":"sql","name":"csrf","content":"select 1"}}')"
 [ "$CODE" = "403" ] && ok "跨站 evil Origin 简单请求 → 403（CSRF 防护）" || bad "跨站 evil Origin 未被拒绝（got ${CODE}）"
-CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/yh-olap/rpc" -H 'content-type: application/json' --data-binary '{"method":"chat.bootstrap","args":{}}')"
+CODE="$(curl -s -b "$JAR" -o /dev/null -w '%{http_code}' -X POST "$BASE/api/yh-olap/rpc" -H 'content-type: application/json' --data-binary '{"method":"chat.bootstrap","args":{}}')"
 [ "$CODE" = "403" ] && ok "缺 x-yh-olap-rpc 自定义头 → 403" || bad "缺自定义头未被拒绝（got ${CODE}）"
-CODE="$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/api/yh-olap/rpc" -H 'content-type: application/json' -H 'x-yh-olap-rpc: 1' -H 'Host: evil.example:5275' --data-binary '{"method":"chat.bootstrap","args":{}}')"
+CODE="$(curl -s -b "$JAR" -o /dev/null -w '%{http_code}' -X POST "$BASE/api/yh-olap/rpc" -H 'content-type: application/json' -H 'x-yh-olap-rpc: 1' -H 'Host: evil.example:5275' --data-binary '{"method":"chat.bootstrap","args":{}}')"
 [ "$CODE" = "403" ] && ok "伪造 Host 头 → 403（DNS rebinding 防护）" || bad "伪造 Host 未被拒绝（got ${CODE}）"
-HDR="$(curl -s -D - -o /dev/null -X OPTIONS "$BASE/api/yh-olap/rpc" -H 'Origin: dsh-app://app' -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: content-type,x-yh-olap-rpc')"
-echo "$HDR" | grep -qi '^HTTP/1.1 204' && echo "$HDR" | grep -qi 'access-control-allow-origin: dsh-app://app' && ok "桌面 App 预检：204 + CORS 回显" || bad "桌面 App 预检失败：$(echo "$HDR" | head -3 | tr '\n' ' ')"
-HDR="$(curl -s -D - -o /dev/null -X POST "$BASE/api/yh-olap/chat" -H 'Origin: dsh-app://app' -H 'content-type: application/json' -d '{}')"
-echo "$HDR" | grep -qi 'access-control-allow-origin: dsh-app://app' && ok "chat 路由实际 POST 带 CORS 头" || bad "chat 路由 POST 缺 CORS 头"
+# 0.3.0 的认证/信任围栏按 Host/Origin 同源判定，dsh-app://app 的跨源预检在插件之前就被 403，
+# 桌面端因此改用同源相对路径（由桌面协议代理）。插件自己的 CORS 预检逻辑用同源 Origin 验证。
+CODE="$(curl -s -b "$JAR" -o /dev/null -w '%{http_code}' -X OPTIONS "$BASE/api/yh-olap/rpc" -H 'Origin: dsh-app://app' -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: content-type,x-yh-olap-rpc')"
+[ "$CODE" = "403" ] && ok "dsh-app 跨源预检 → 403（0.3.0 认证围栏；桌面改同源代理）" || bad "dsh-app 跨源预检期望 403（got ${CODE}）"
+HDR="$(curl -s -D - -o /dev/null -b "$JAR" -X OPTIONS "$BASE/api/yh-olap/rpc" -H "Origin: ${BASE}" -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: content-type,x-yh-olap-rpc')"
+echo "$HDR" | grep -qi '^HTTP/1.1 204' && echo "$HDR" | grep -qi "access-control-allow-origin: ${BASE}" && ok "同源 Origin 预检：204 + CORS 回显（插件 CORS 逻辑）" || bad "同源 Origin 预检失败：$(echo "$HDR" | head -3 | tr '\n' ' ')"
+HDR="$(curl -s -D - -o /dev/null -b "$JAR" -X POST "$BASE/api/yh-olap/chat" -H "Origin: ${BASE}" -H 'content-type: application/json' -d '{}')"
+echo "$HDR" | grep -qi "access-control-allow-origin: ${BASE}" && ok "chat 路由实际 POST 带 CORS 头" || bad "chat 路由 POST 缺 CORS 头"
 CODE="$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS "$BASE/api/yh-olap/chat" -H 'Origin: https://evil.example' -H 'Access-Control-Request-Method: POST')"
 [ "$CODE" = "403" ] && ok "非法 Origin 预检 → 403" || bad "非法 Origin 预检应为 403（got ${CODE}）"
 CT="$(curl -s -o "$VHOME/favicon" -w '%{content_type}' "$BASE/favicon.svg")"
@@ -162,11 +201,6 @@ echo "$CT" | grep -qi 'svg' && ok "favicon 是 DSH 自带 SVG（未被插件劫�
 
 # ---------- 5. boot graph / client bundle ----------
 head2 "5. Client boot graph"
-JAR="$VHOME/cookies.txt"; rm -f "$JAR"
-CODE_NO_TOKEN="$(curl -s -o /dev/null -w '%{http_code}' "$BASE/")"
-[ "$CODE_NO_TOKEN" = "401" ] && ok "无 token 首页 401（鉴权生效）" || bad "无 token 首页期望 401（got ${CODE_NO_TOKEN}）"
-EXCH="$(curl -s -o /dev/null -w '%{http_code}' -c "$JAR" "$BASE/?token=$TOKEN")"
-[ "$EXCH" = "303" ] && ok "token 换 cookie（303）" || bad "token 交换期望 303（got ${EXCH}）"
 CODE="$(curl -s -b "$JAR" -o "$VHOME/index.html" -w '%{http_code}' "$BASE/")"
 [ "$CODE" = "200" ] && grep -q '__DSH_BOOT__' "$VHOME/index.html" && ok "首页 200 且含 __DSH_BOOT__" || bad "首页异常（code=${CODE}）"
 if grep -q 'dsh-yh-olap-workstation' "$VHOME/index.html"; then ok "boot graph 含插件 client 行"; else bad "boot graph 缺少插件 client 行"; fi
@@ -178,7 +212,11 @@ if [ -n "$BUNDLE_URL" ]; then
 else
   bad "index 中找不到 client bundle URL"
 fi
-if grep -q '__DSH_TRANSPORT__' "$VHOME/client.js" 2>/dev/null; then ok "client bundle 含桌面 RPC/SSE 基址适配"; else bad "client bundle 缺少 __DSH_TRANSPORT__ 基址适配"; fi
+if grep -q '/api/yh-olap/rpc' "$VHOME/client.js" 2>/dev/null && ! grep -q '__DSH_TRANSPORT__' "$VHOME/client.js" 2>/dev/null; then
+  ok "client bundle 用同源相对路径（无 __DSH_TRANSPORT__ 绝对基址）"
+else
+  bad "client bundle 仍是绝对传输基址或缺少 /api/yh-olap/rpc 路径"
+fi
 if grep -q 'yh-olap-chat' "$VHOME/client.js" 2>/dev/null; then ok "client bundle 含工作台助手"; else bad "client bundle 缺少助手 UI"; fi
 
 # ---------- 6. 浏览器断言 ----------
@@ -303,10 +341,15 @@ const botTabs = await page.evaluate(() => {
   const cs = getComputedStyle(on)
   const acs = getComputedStyle(on, '::after')
   const bcs = getComputedStyle(bar)
-  return { barH: Math.round(bar.getBoundingClientRect().height), padBottom: parseFloat(cs.paddingBottom), align: bcs.alignItems, afterH: acs.height, afterW: acs.width, afterRadius: acs.borderRadius }
+  // 新版 Chromium 把 flex-end 的计算值规范化成 "flow-end"/"end"，所以「文字底部锚定」
+  // 直接用几何位置判定（按钮底边贴住 40px 栏底），不再比较 alignItems 字符串。
+  const br = bar.getBoundingClientRect()
+  const or = on.getBoundingClientRect()
+  return { barH: Math.round(br.height), padBottom: parseFloat(cs.paddingBottom), align: bcs.alignItems, bottomGap: Math.round(br.bottom - or.bottom), afterH: acs.height, afterW: acs.width, afterRadius: acs.borderRadius }
 })
 log('botTabBarHeight', botTabs ? botTabs.barH : 0)
-log('botTabAiry', !!(botTabs && botTabs.barH >= 40 && botTabs.padBottom >= 13 && botTabs.align === 'flex-end' && botTabs.afterH === '3px' && botTabs.afterW === '20px' && botTabs.afterRadius !== '0px'))
+log('botTabAlign', botTabs ? botTabs.align : '')
+log('botTabAiry', !!(botTabs && botTabs.barH >= 40 && botTabs.padBottom >= 13 && botTabs.bottomGap >= 0 && botTabs.bottomGap <= 1 && botTabs.afterH === '3px' && botTabs.afterW === '20px' && botTabs.afterRadius !== '0px'))
 // hive 引擎下 Session 参数按钮应可用（在「更多」菜单里）
 const hiveSwitched = await page.evaluate(() => {
   const sel = document.querySelector('.yh-olap-fsel')

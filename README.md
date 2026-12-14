@@ -31,7 +31,8 @@
 
 ## 安装
 
-需要 DSH `>=0.2.1-rc.5 <0.3.0`（当前验证：桌面版 0.2.2-rc.1）。
+需要 DSH `^0.3.0-rc.1`。RPC/SSE 一律走同源相对路径：web 用 DSH 的 `dsh-auth` cookie 认证，
+桌面（`dsh-app://app`）由协议代理转发到本机 Host 并注入认证。
 
 ```bash
 # 1) 装依赖（link 安装，无需发布）
@@ -112,8 +113,9 @@ bash test/chat-turn-probe.sh        # 可选：一次真实模型对话
 - 右侧栏 OLAP tab / 引导页卡片 / `/olap` 模式 chip / `@olap` 引用源 / 全局 `olap` 模型工具已移除；
   工作台助手是替代。
 - 工作区从 per-session 改为单工作区 `default`，旧目录首次打开时自动迁移最近一份。
-- 助手默认使用 DSH 隐藏 Agent 会话（依赖 DSH 0.2.x 的 agentLoop 事件/服务）；DSH 升级后
-  先重跑 `node test/agent-runtime.mjs` 与 `bash test/verify.sh`。需要回退旧自研循环时设
+- 助手默认使用 DSH 隐藏 Agent 会话（依赖 DSH 0.3.x 的 `agents` + `sessionPersistence` 服务、
+  `agent.model.select`、`agent/assistant-stream` 事件）；DSH 升级后先重跑
+  `node test/agent-runtime.mjs` 与 `bash test/verify.sh`。需要回退旧自研循环时设
   `YH_OLAP_ASSISTANT_RUNTIME=classic`（经典模式对话历史在 `chat.json`）。
 - 详细契约见 `AGENTS.md`。
 

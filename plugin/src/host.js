@@ -808,9 +808,10 @@ function handleChatAck(body) {
 }
 
 
-// ===== WORKSTATION: RPC/SSE CORS（桌面 App / 本机 Web 的工作台跨源调用）=====
-// 桌面 Electron 页面 origin 是 dsh-app://app，客户端会 fetch 本机传输层的
-// /api/yh-olap/rpc —— 跨源请求需要 CORS 响应头（含 OPTIONS 预检）。
+// ===== WORKSTATION: RPC/SSE CORS（纵深防御，正常调用不跨源）=====
+// client 一律用同源相对路径 /api/yh-olap/...：web 直连同源、认证走 DSH 的 dsh-auth cookie；
+// 桌面 dsh-app://app 由协议代理把请求转发到本机 Host 并注入认证，同样是同源语义。
+// 这里保留白名单 CORS（OPTIONS 预检 + 回显 ACAO）只作纵深防御，不依赖它工作。
 // 白名单（大小写不敏感）：dsh-app://app；http(s):// 的 127.0.0.1 / localhost / [::1]（可带端口）。
 // 只回显精确 origin，不发 access-control-allow-credentials。
 const CORS_ALLOWED_ORIGIN = /^(?:dsh-app:\/\/app|https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?)$/i

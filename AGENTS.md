@@ -31,7 +31,7 @@ plugin/
   build.mjs          esbuild 把 src/client/index.js 打成 dist/client.js（committed）
   src/host.js        Host 半（plain ESM，Node）：路由/CORS、OLAP 认证与 API 代理、
                      工作区持久化、助手 SSE 入口（agent/classic 双运行时）
-  src/agent-assistant.js  隐藏 DSH Agent 运行时（每标签 Session、工具桥、模型 waterfall、历史）
+  src/agent-assistant.js  隐藏 DSH Agent 运行时（每标签 Session、工具桥、模型选择、历史）
   src/assistant.js   经典回退：提示词/模型选择/自研流式工具循环（依赖注入，可单测）
   src/assistant-tools.js  助手工具 schema + 只读 SQL 校验 + 工具执行器
   src/workspace-store.js  单工作区文件、chat.json、旧 per-session 迁移
@@ -107,12 +107,18 @@ bash test/verify.sh
 
 - `POST /api/yh-olap/rpc`（JSON 方法分发）、`POST /api/yh-olap/chat`（SSE）、
   `POST /api/yh-olap/chat/ack`、`POST /api/yh-olap/chat/stop` 四条 exact 路由。
-- 桌面 App 页面 origin 是 `dsh-app://app`，相对路径会 404，跨源必须带 CORS：
-  - client 侧 `rpc.js`：`window.__DSH_TRANSPORT__.streamBaseUrl` 绝对基址；无该基址
-    （web 同源）时才回退相对路径，桌面路径不得依赖回退；
-  - host 侧：OPTIONS 预检 204 + 白名单 Origin 回显 ACAO（`dsh-app://app` 与
-    `http(s)://127.0.0.1|localhost|[::1]`，可带端口），白名单内响应带 CORS、
-    `Vary: Origin`、`no-store`；非法 Origin 预检 403。
+- **传输一律同源相对路径**（DSH 0.3.0）：client `rpc.js` 只拼 `/api/yh-olap/...`，不再读
+  `window.__DSH_TRANSPORT__.streamBaseUrl` 之类的绝对基址——0.3.0 桌面页 origin 是
+  `dsh-app://app`，绝对 http 跨源请求会被认证/信任围栏拒绝（`TypeError: Failed to fetch`）；
+  同源相对路径由桌面协议代理到本机 Host 并注入认证，web 模式直连同源。
+- 4 个 fetch（rpc / chat / ack / stop）用默认同源凭据 `credentials:'same-origin'`，
+  **不要写 `omit`**：0.3.0 web 模式缺 `dsh-auth` cookie 会 401；`cache:'no-store'` 与
+  `x-yh-olap-rpc: 1` 保留。
+- 0.3.0 认证顺序：DSH 自己的认证（`dsh-auth` cookie；无 cookie → 401、跨源 Origin → 403）
+  先于插件路由；插件的 Host / Origin / `x-yh-olap-rpc` 校验在其后仍然生效。
+- host 侧 CORS 保留作纵深防御：OPTIONS 预检 204 + 白名单 Origin 回显 ACAO（`dsh-app://app` 与
+  `http(s)://127.0.0.1|localhost|[::1]`，可带端口），白名单内响应带 CORS、
+  `Vary: Origin`、`no-store`；非法 Origin 预检 403。
 - **浏览器侧授权边界（2026-11 加固）**：仅 loopback 不足以挡住跨站简单请求。所有非
   OPTIONS 请求必须同时满足：
   1. `Host` ∈ `127.0.0.1` / `localhost` / `::1`（防 DNS rebinding）；
@@ -134,7 +140,10 @@ bash test/verify.sh
   按最新 mtime 复制一份 sql+params 到 default，写 `migration.json`；**不删除旧文件**；
   迁移用 `COPYFILE_EXCL`，不覆盖 default 已有 params。
 - 对话历史：默认在隐藏 DSH Session 里（每标签一份，从 `session.deriveMessages()` 恢复，
-  过滤 runtime context 与注入状态块前缀）；标签→sessionId 映射存
+  过滤 runtime context 与注入状态块前缀）。**0.3.0 的必需 runtime context 是
+  `source.kind==='runtime-context'` 的 user 消息（文本形如 `<system-reminder>…your current
+  session…`），不是用户发言，恢复 UI 历史时必须按该 kind 跳过**（旧文本前缀判断只作兜底）；
+  标签→sessionId 映射存
   `default/settings.json` 的 `agents`。经典回退模式仍用 `default/chat.json`
   （`{version:1,messages:[...]}`，单条 ≤16000 字符、总 ≤512KB、最多 200 条；原子写 tmp）。
 - 经典回退模式回灌模型时跳过 `isError` 消息、单条 ≤4k、总预算 48k；错误消息只展示不喂模型。
@@ -157,15 +166,23 @@ bash test/verify.sh
   - 每 `(workbenchId, tabId)` 一个 Session；`agents.create({sessionId, meta:{origin:'subagent'}, agentOptions})`，
     不设 cwd、不加入 workspace；`settings.agents[tabId].sessionId` 持久化，重启 `agents.resume`。
     不预建：没聊过的标签 bootstrap 只返回空历史。
-  - 工具：`setup` 里先 `tools.restrict({deny: 所有当前继承工具})`，再 scoped `register`
-    工作台 4 个工具（复用 `assistant-tools.js` 的 `createToolExecutor` + SSE ack 桥）；
-    另注册 `tools.guard` 拒绝执行工作台以外的工具；工具结果值必须 JSON 安全，
+  - 工具：`setup(agentCtx, agent)` 里先用 `agentCtx.tools.getAll(agent)` 列出当前 scope 可见的
+    继承工具（0.3.0 的 tools 服务**没有 `schemas()`**，方法只有 register/include/restrict/get/
+    getAll/setRoot/setHosts/execute/guard/checkGuards），再 `tools.restrict({deny: 全部继承工具})`
+    （`run_code` 必须剔掉：restrict 不允许命名 PTC 程序入口，否则整条收窄抛错被跳过），
+    之后 scoped `register` 工作台 4 个工具（复用 `assistant-tools.js` 的 `createToolExecutor` +
+    SSE ack 桥）；另注册 `tools.guard` 拒绝执行工作台以外的工具；工具结果值必须 JSON 安全，
     失败抛 Error 让模型看到 isError。
   - 提示词：`systemPrompt.section({complete:true})` 用 `buildSystemPrompt` 替换 DSH
     coding-agent 全局提示词；`suppressRuntimeContext()` 只压 optional context
     （工作目录/沙箱是必需 context，仍在 session 里，UI 历史恢复时过滤）。
-  - 模型：`agent/request` waterfall 每轮读取 `settings.model` 覆盖 provider/model，
-    未选择回退 `agentDefaultModel`。模型选择器/SSE start 字段不变。
+  - 模型：创建/恢复时用 `agentOptions` 定初始 route；之后在 `ensureAgent` 建好 handle 后与每轮
+    `runTurn` followup 之前比较 `agent.model.current()` 与 `resolveSelectedRoute(ctx,
+    settings.model)`，不同才 `agent.model.select({provider, model})`（effort 省略＝适配器默认），
+    对下一个 step 生效＝下一轮对话生效，等值调用 no-op；select 抛错只记日志、不中断本轮。
+    **不要再用 `agent/request` 覆盖模型**：0.3.0 在 step 准备时已固定 provider/model，
+    listener 改这三者会直接拒绝整个 step。未选择回退 `agentDefaultModel`。模型选择器 / SSE
+    start 字段不变。
   - 流式：订阅 `agent/assistant-stream` 的 `text-delta` → SSE `text`；工具行由工具
     execute 前后直接发 SSE `tool`；stop/断连 `agent.cancel({kind:'user'})`。
   - 历史：`bootstrap` 用 `session.deriveMessages()` 转 UI 消息；`chat.clear` 释放 Agent、
@@ -327,10 +344,16 @@ Host 改动需重启 App 生效；只改 client 时刷新页面也会拉新 bund
 
 ## 验证流程（改代码后）
 
+> DSH 0.3.0 CLI 不一定在 PATH：本轮用的是 `/tmp/dsh030/node_modules/.bin/dsh`（0.3.0-rc.1，临时安装）。
+> `dsh web --port <p> --no-open` 启动后 stdout 打印 `http://127.0.0.1:<p>/?token=<TOKEN>`；GET
+> 该 URL 返回 303 + `Set-Cookie: dsh-auth-<authority-hash>=…`，之后所有 `/api/*` 都要带这个
+> cookie（无 cookie → 401，跨源 Origin → 403）。测试脚本要先用 token 换 cookie 再发请求。
+
 1. `cd plugin && npm run build && npm run check`；提交前再确认 `git diff --exit-code -- dist/client.js`
    （dist 必须与源码同步）。
 2. `cd .. && node --test test/unit/*.test.mjs`（词表/补全/时间/工作区/助手工具/助手循环）。
-3. `node test/tool-case-0.2.0.mjs`（真实 dsh-tools 校验器 + 插件 RPC；工作区重定向到 /tmp）。
+3. `node test/tool-case-0.2.0.mjs`（真实 dsh-tools 校验器 + 插件 RPC；工作区重定向到 /tmp；
+   0.3.0 校验器取自 `/tmp/dsh030/node_modules/@deepseek-ai/dsh-tools`）。
 4. `bash test/verify.sh`：隔离 DSH_HOME + 临时 profile + 隔离工作区起 5275 实例，
    断言 profile 组合 / RPC 安全头 + CORS / boot graph / 左侧栏入口 / main 面板 / 树开关 /
    编辑器 / 自动保存 / 刷新恢复 / 模型菜单与选择持久化 / 补全 / 查找面板 / 深色弹层 /
@@ -343,8 +366,8 @@ Host 改动需重启 App 生效；只改 client 时刷新页面也会拉新 bund
    `settings.agents` 映射；不联网。
 6. `bash test/chat-turn-probe.sh`（可选，一次真实模型调用）：打开工作台发一句要求调用
    `read_workspace` 的话，断言完成、无错误、对话落盘。
-7. `node test/desktop-check.mjs`：桌面 App 重启后，CDP 只读验证 `dsh-app://app` 下 RPC/CORS、
-   左侧入口、main 面板/CM/助手挂载。
+7. `node test/desktop-check.mjs`：桌面 App 重启后，CDP 只读验证 `dsh-app://app` 下同源相对
+   路径 RPC（200）、左侧入口、main 面板/CM/助手挂载。
 
 **红线**：
 - 不要用 headless/CDP 直接驱动**真实用户实例**的编辑器（会自动落盘覆盖标签）。需要驱动
@@ -357,6 +380,13 @@ Host 改动需重启 App 生效；只改 client 时刷新页面也会拉新 bund
 
 ## 更新历史（要点，详细见 git log）
 
+- **2026-11 2.1：适配 DSH 0.3.0**
+  - 传输：client 改同源相对路径，删掉 `__DSH_TRANSPORT__.streamBaseUrl` 绝对基址；
+    rpc/chat/ack/stop 四个 fetch 改同源默认凭据（web 需要 `dsh-auth` cookie）。
+  - 助手：删除 `agent/request` 模型覆盖（0.3.0 在 step 准备后改 route 会拒绝 step），
+    改 `agent.model.current()/select()`；工具收窄改用 `tools.getAll(agent)`（`schemas()` 已不存在）；
+    `setup` 形参改 `(agentCtx, agent)`。
+  - `engines.dsh` 改 `^0.3.0-rc.1`，包版本 2.1.0。
 - **2026-11 助手切换隐藏 DSH Agent（C 方案）**
   - 默认每 OLAP 标签一个隐藏 Session（origin subagent、无 cwd、不挂 workspace），
     不出现在 DSH 会话列表；session 仍落盘（已确认接受）。
