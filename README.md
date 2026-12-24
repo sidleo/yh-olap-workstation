@@ -31,7 +31,7 @@
 
 ## 安装
 
-需要 DSH `^0.3.0-rc.1`。RPC/SSE 一律走同源相对路径：web 用 DSH 的 `dsh-auth` cookie 认证，
+需要 DSH `^0.4.0-alpha.1`。RPC/SSE 一律走同源相对路径：web 用 DSH 的 `dsh-auth` cookie 认证，
 桌面（`dsh-app://app`）由协议代理转发到本机 Host 并注入认证。
 
 ```bash
@@ -86,6 +86,9 @@ node test/desktop-check.mjs
 - 只读 SQL：`run_sql` 工具会拒绝 DDL/DML/多语句；写 SQL 仍可写入编辑器但不会执行。
 - 工具集：`read_workspace` / `write_sql` / `run_sql` / `list_metadata`；
   经典回退模式下若 DSH 装了可直接调用的 wiki 工具，会自动带上（Agent 模式暂未接入 wiki）。
+  DSH 0.4 的 CUA 会给 Agent 注入 `cua_run_code`；工作台为隐藏 Agent 安装只放行上述 4 个工具的根，
+  并在执行前按工具名再次拦截；模型只会看到这四个工具。工具边界安装或校验失败时，
+  该助手不会启动（fail-closed）。
 - 模型：工作台选择优先，未选择时跟随 DSH 当前默认模型；没有可用模型时助手显示明确提示，
   SQL 功能不受影响。
 - 不做：shell/文件/网络工具、多工作区切换、附件。
@@ -113,7 +116,7 @@ bash test/chat-turn-probe.sh        # 可选：一次真实模型对话
 - 右侧栏 OLAP tab / 引导页卡片 / `/olap` 模式 chip / `@olap` 引用源 / 全局 `olap` 模型工具已移除；
   工作台助手是替代。
 - 工作区从 per-session 改为单工作区 `default`，旧目录首次打开时自动迁移最近一份。
-- 助手默认使用 DSH 隐藏 Agent 会话（依赖 DSH 0.3.x 的 `agents` + `sessionPersistence` 服务、
+- 助手默认使用 DSH 隐藏 Agent 会话（依赖 DSH 0.4.x 的 `agents` + `sessionPersistence` 服务、
   `agent.model.select`、`agent/assistant-stream` 事件）；DSH 升级后先重跑
   `node test/agent-runtime.mjs` 与 `bash test/verify.sh`。需要回退旧自研循环时设
   `YH_OLAP_ASSISTANT_RUNTIME=classic`（经典模式对话历史在 `chat.json`）。

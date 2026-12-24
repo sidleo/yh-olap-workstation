@@ -240,15 +240,21 @@ async function main() {
     assert(end1.message.tools && end1.message.tools.length === 1, 'done 消息带工具摘要')
     assert(!ev1.find(function (e) { return e.type === 'error' }), '无 error 事件')
 
-    // 工具收窄：隐藏 Agent 的模型请求只能看到工作台 4 个工具（coding/bash/MCP 全被 deny）。
+    // 工具收窄：隐藏 Agent 的模型请求只能看到工作台 4 个工具（coding/bash/MCP/CUA 均不可见）。
     const WORKBENCH_TOOLS = ['read_workspace', 'write_sql', 'run_sql', 'list_metadata']
+    const sortedWorkbenchTools = WORKBENCH_TOOLS.slice().sort()
+    const isWorkbenchOnly = function (call) {
+      const names = Array.isArray(call.tools) ? call.tools.slice().sort() : []
+      return names.length === sortedWorkbenchTools.length && sortedWorkbenchTools.every(function (n, i) { return names[i] === n })
+    }
     const calls1 = await readFakeCalls()
     const agentCalls1 = calls1.filter(function (c) { return Array.isArray(c.tools) && c.tools.length > 0 })
     const firstTools = agentCalls1.length ? agentCalls1[0].tools.slice().sort() : []
     assert(agentCalls1.length > 0, 'fake LLM 记录到 Agent 模型请求', String(calls1.length))
+    assert(firstTools.indexOf('cua_run_code') < 0, '工具收窄：模型请求不含 CUA cua_run_code', JSON.stringify(firstTools))
     assert(
-      firstTools.length === WORKBENCH_TOOLS.length && WORKBENCH_TOOLS.slice().sort().every(function (n) { return firstTools.indexOf(n) >= 0 }),
-      '工具收窄：模型只看到工作台 4 个工具',
+      isWorkbenchOnly({ tools: firstTools }),
+      '工具收窄：模型只看到工作台 4 个工具（不含 cua_run_code）',
       JSON.stringify(firstTools),
     )
 
@@ -284,6 +290,7 @@ async function main() {
     const wsRow = Object.values(wsStore.tables.workspaces)[0]
     assert(Array.isArray(wsRow.sessionIds) && wsRow.sessionIds.length === 0, 'workspace.sessionIds 仍为空（侧栏不会列出）', JSON.stringify(wsRow.sessionIds))
 
+    const callsBeforeRestart = (await readFakeCalls()).length
     await stopServer(child)
     child = await startServer()
     const boot1e = await rpc('chat.bootstrap', { workbenchId: 'default', tabId: '1' })
@@ -294,6 +301,12 @@ async function main() {
     const ev4 = await runChat(1, '继续')
     const end4 = ev4.find(function (e) { return e.type === 'done' })
     assert(!!end4 && /假模型回复：第3轮/.test(end4.message.text), '重启后继续对话', end4 && end4.message && end4.message.text)
+    const resumedCalls = (await readFakeCalls()).slice(callsBeforeRestart)
+    assert(
+      resumedCalls.length > 0 && resumedCalls.every(isWorkbenchOnly),
+      '重启后模型仍只看到工作台 4 个工具（不含 cua_run_code）',
+      JSON.stringify(resumedCalls.map(function (c) { return c.tools })),
+    )
 
     // 模型切换：工作台选择 fake provider/model 后，下一轮 Agent 模型请求必须用新 route
     //（0.3.0 唯一有效路径 agent.model.select；旧的 agent/request 覆盖已删除）。
@@ -306,6 +319,11 @@ async function main() {
     assert(!ev5.find(function (e) { return e.type === 'error' }), '换模型回合无 error 事件')
     const switched = (await readFakeCalls()).slice(beforeSwitch)
     const switchedAgentCalls = switched.filter(function (c) { return Array.isArray(c.tools) && c.tools.length > 0 })
+    assert(
+      switchedAgentCalls.length > 0 && switchedAgentCalls.every(isWorkbenchOnly),
+      '换模型后模型仍只看到工作台 4 个工具（不含 cua_run_code）',
+      JSON.stringify(switchedAgentCalls.map(function (c) { return c.tools })),
+    )
     assert(
       switchedAgentCalls.length > 0 && switchedAgentCalls.every(function (c) { return c.provider === 'yh-olap-fake' && c.model === 'fake-selected' }),
       'agent.model.select 生效：下一轮模型请求用新 provider/model',

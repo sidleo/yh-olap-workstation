@@ -64,7 +64,7 @@ plugin/
   locale/*.json      插件管理器展示用 meta title/description
   icon.svg           插件图标
 test/
-  unit/              纯函数单测（完成词表/补全/时间/工作区路径/助手工具/助手循环/括号选区/格式化缩进）
+  unit/              单测（词表/补全/时间/工作区路径/助手工具/助手循环/工具根边界/括号选区/格式化缩进）
   verify.sh          隔离实例 + 浏览器断言（主验证入口）
   agent-runtime.mjs  隔离实例 + fake LLM：隐藏 Agent、每标签历史、工具 ack、重启 resume
   fixtures/fake-llm/ 测试专用 llm/stream 拦截插件（仅测试 profile 加载）
@@ -166,13 +166,18 @@ bash test/verify.sh
   - 每 `(workbenchId, tabId)` 一个 Session；`agents.create({sessionId, meta:{origin:'subagent'}, agentOptions})`，
     不设 cwd、不加入 workspace；`settings.agents[tabId].sessionId` 持久化，重启 `agents.resume`。
     不预建：没聊过的标签 bootstrap 只返回空历史。
-  - 工具：`setup(agentCtx, agent)` 里先用 `agentCtx.tools.getAll(agent)` 列出当前 scope 可见的
-    继承工具（0.3.0 的 tools 服务**没有 `schemas()`**，方法只有 register/include/restrict/get/
-    getAll/setRoot/setHosts/execute/guard/checkGuards），再 `tools.restrict({deny: 全部继承工具})`
-    （`run_code` 必须剔掉：restrict 不允许命名 PTC 程序入口，否则整条收窄抛错被跳过），
-    之后 scoped `register` 工作台 4 个工具（复用 `assistant-tools.js` 的 `createToolExecutor` +
-    SSE ack 桥）；另注册 `tools.guard` 拒绝执行工作台以外的工具；工具结果值必须 JSON 安全，
-    失败抛 Error 让模型看到 isError。
+  - 工具：`setup(agentCtx, agent)` 是安全边界，必须 fail-closed：先用 `getAll(agent)` 列出当前
+    可见工具（0.4 的 tools 服务没有 `schemas()`），`tools.restrict({deny: 全部继承工具除去
+    run_code})`（restrict 不允许命名 PTC 程序入口 `run_code`，带它会整条抛错）；再
+    `tools.guard` 只放行工作台工具，scoped `register` 4 个工作台工具（复用
+    `assistant-tools.js` 的 `createToolExecutor` + SSE ack 桥），然后
+    `tools.setRoot(createWorkbenchToolRoot())` 并复查 `getAll(agent)` 名称集合恰为这 4 个。
+    **DSH 0.4 的 CUA 会把 `cua_run_code` 直接 include 进 Agent 自身作用域**，`restrict` 只收窄
+    继承工具、管不到它，所以必须有最后这个只放行 4 个工具的轻量过滤 root（linked 安装无法
+    import DSH 包）；root 的 `getAll` 不吞同名冲突（交 DSH 的 `resolveToolList` 报
+    `ToolCompositionError`），`get` 遇同名多个定义抛错。**任意收窄/安装/复查失败都必须让
+    setup 抛错，不得只记日志后继续启动 Agent。** 工具结果值必须 JSON 安全，失败抛 Error 让
+    模型看到 isError。
   - 提示词：`systemPrompt.section({complete:true})` 用 `buildSystemPrompt` 替换 DSH
     coding-agent 全局提示词；`suppressRuntimeContext()` 只压 optional context
     （工作目录/沙箱是必需 context，仍在 session 里，UI 历史恢复时过滤）。
@@ -344,7 +349,7 @@ Host 改动需重启 App 生效；只改 client 时刷新页面也会拉新 bund
 
 ## 验证流程（改代码后）
 
-> DSH 0.3.0 CLI 不一定在 PATH：本轮用的是 `/tmp/dsh030/node_modules/.bin/dsh`（0.3.0-rc.1，临时安装）。
+> DSH 0.4 CLI 不一定在 PATH：测试时用 `DSH_BIN` 指向一个 0.4.0-alpha.1 的 CLI 安装。
 > `dsh web --port <p> --no-open` 启动后 stdout 打印 `http://127.0.0.1:<p>/?token=<TOKEN>`；GET
 > 该 URL 返回 303 + `Set-Cookie: dsh-auth-<authority-hash>=…`，之后所有 `/api/*` 都要带这个
 > cookie（无 cookie → 401，跨源 Origin → 403）。测试脚本要先用 token 换 cookie 再发请求。
@@ -353,7 +358,7 @@ Host 改动需重启 App 生效；只改 client 时刷新页面也会拉新 bund
    （dist 必须与源码同步）。
 2. `cd .. && node --test test/unit/*.test.mjs`（词表/补全/时间/工作区/助手工具/助手循环）。
 3. `node test/tool-case-0.2.0.mjs`（真实 dsh-tools 校验器 + 插件 RPC；工作区重定向到 /tmp；
-   0.3.0 校验器取自 `/tmp/dsh030/node_modules/@deepseek-ai/dsh-tools`）。
+   可用 `DSH_ROOT=<含 node_modules/@deepseek-ai 的 0.4 安装根>` 指定校验器）。
 4. `bash test/verify.sh`：隔离 DSH_HOME + 临时 profile + 隔离工作区起 5275 实例，
    断言 profile 组合 / RPC 安全头 + CORS / boot graph / 左侧栏入口 / main 面板 / 树开关 /
    编辑器 / 自动保存 / 刷新恢复 / 模型菜单与选择持久化 / 补全 / 查找面板 / 深色弹层 /
@@ -380,6 +385,11 @@ Host 改动需重启 App 生效；只改 client 时刷新页面也会拉新 bund
 
 ## 更新历史（要点，详细见 git log）
 
+- **2026-12 2.2：适配 DSH 0.4.0-alpha.1**
+  - `engines.dsh` 改 `^0.4.0-alpha.1`，包版本 2.2.0。
+  - 助手工具根：DSH 0.4 的 CUA 把 `cua_run_code` 注册进 Agent 自身作用域，`tools.restrict`
+    只收窄继承工具；新增只放行工作台 4 个工具的轻量 tool root，保持模型工具面与 guard 边界。
+    工具边界安装/校验失败让 Agent setup 失败（fail-closed）；root 不再吞同名冲突。
 - **2026-11 2.1：适配 DSH 0.3.0**
   - 传输：client 改同源相对路径，删掉 `__DSH_TRANSPORT__.streamBaseUrl` 绝对基址；
     rpc/chat/ack/stop 四个 fetch 改同源默认凭据（web 需要 `dsh-auth` cookie）。

@@ -19,6 +19,7 @@ import {
 const AGENT_PROMPT_SECTION = 'yh-olap-workbench'
 const STATE_MARKER = '\n\n'
 const MAX_HISTORY = 200
+const WORKBENCH_TOOL_NAMES = new Set(TOOL_DEFS.map(function (d) { return d.name }))
 
 function textOfContent(content) {
   if (!Array.isArray(content)) return ''
@@ -54,6 +55,39 @@ function toolOutputSchema() {
 
 function cloneState(raw) {
   try { return JSON.parse(JSON.stringify(raw && typeof raw === 'object' ? raw : { tabs: [], activeTab: 0 })) } catch (e) { return { tabs: [], activeTab: 0 } }
+}
+
+// DSH 0.4 的 CUA 会把 cua_run_code 注册进 Agent 自身作用域，tools.restrict 只能收窄继承工具。
+// 为工作台 Agent 选一个只暴露工作台工具的根，避免模型看到/调用 CUA 入口。
+function createWorkbenchToolRoot() {
+  const sources = new Set()
+  return {
+    register: function () { throw new Error('工作台工具根不接受直接注册') },
+    include: function (source) {
+      sources.add(source)
+      return function () { sources.delete(source) }
+    },
+    get: function (name, scope) {
+      if (!WORKBENCH_TOOL_NAMES.has(name)) return undefined
+      let found = undefined
+      for (const source of sources) {
+        const tool = source.get(name, scope)
+        if (!tool) continue
+        if (found) throw new Error('工作台工具根中工具 "' + name + '" 有多个定义')
+        found = tool
+      }
+      return found
+    },
+    getAll: function (scope) {
+      const tools = []
+      for (const source of sources) {
+        for (const tool of source.getAll(scope)) {
+          if (tool && WORKBENCH_TOOL_NAMES.has(tool.name)) tools.push(tool)
+        }
+      }
+      return tools
+    },
+  }
 }
 
 /**
@@ -124,23 +158,15 @@ export function createAgentAssistant(deps) {
 
   function setupFor() {
     return async function setup(agentCtx, agent) {
-      // 收窄工具：inherit 的全局/preset 工具全部 deny，只剩本插件注册的工具。
-      // 0.3.0 的 tools 服务没有 schemas()；列「当前 scope 可见的工具」用 getAll(agent)。
-      // deny 不能出现 PTC 程序入口 run_code（tools.restrict 会直接抛错，整条收窄失效）。
-      try {
-        const inherited = (agentCtx.tools && typeof agentCtx.tools.getAll === 'function' ? agentCtx.tools.getAll(agent) : []).map(function (t) { return t && t.name }).filter(Boolean)
-        const deny = inherited.filter(function (name) { return name !== 'run_code' })
-        if (deny.length) agentCtx.tools.restrict({ deny: deny })
-      } catch (e) { /* 收窄失败时由调用方记录；不影响创建 */ }
-      // 即使之后有全局/MCP 工具动态挂进来，也禁止工作台 Agent 执行工作台以外的工具。
-      try {
-        const allowed = new Set(TOOL_DEFS.map(function (d) { return d.name }))
-        if (typeof agentCtx.tools.guard === 'function') {
-          agentCtx.tools.guard(function (execution) {
-            return allowed.has(execution && execution.name) ? undefined : 'OLAP 工作台只允许工作台工具'
-          })
-        }
-      } catch (e) { /* ignore */ }
+      // 工具边界必须完整生效，任何一步失败都让 Agent setup 失败（fail-closed）。
+      // 先 deny 继承工具；deny 不能出现 PTC 程序入口 run_code，restrict 会直接抛错。
+      const inherited = agentCtx.tools.getAll(agent).map(function (t) { return t && t.name }).filter(Boolean)
+      const deny = inherited.filter(function (name) { return name !== 'run_code' })
+      if (deny.length) agentCtx.tools.restrict({ deny: deny })
+      // 即使之后有全局/MCP/CUA 工具动态挂进来，也禁止执行工作台以外的工具。
+      agentCtx.tools.guard(function (execution) {
+        return WORKBENCH_TOOL_NAMES.has(execution && execution.name) ? undefined : 'OLAP 工作台只允许工作台工具'
+      })
       for (const def of TOOL_DEFS) {
         agentCtx.tools.register({
           name: def.name,
@@ -160,6 +186,12 @@ export function createAgentAssistant(deps) {
             return runTool(turn, def.name, args, exec)
           },
         })
+      }
+      agentCtx.tools.setRoot(createWorkbenchToolRoot())
+      const visible = agentCtx.tools.getAll(agent).map(function (t) { return t && t.name }).sort()
+      const expected = Array.from(WORKBENCH_TOOL_NAMES).sort()
+      if (visible.length !== expected.length || visible.some(function (name, i) { return name !== expected[i] })) {
+        throw new Error('工作台工具边界未生效：' + (visible.join(', ') || '(无工具)'))
       }
       try {
         // 用 complete 段替换 DSH 全局 coding-agent 提示词，避免模型以为自己有 shell/文件工具。
@@ -393,5 +425,5 @@ export function createAgentAssistant(deps) {
     turns.clear()
   }
 
-  return { ensureAgent, runTurn, bootstrap, clear, dropTab, dispose, _internal: { toHistoryMessages } }
+  return { ensureAgent, runTurn, bootstrap, clear, dropTab, dispose, _internal: { toHistoryMessages, createWorkbenchToolRoot, setupFor } }
 }
