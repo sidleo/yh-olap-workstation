@@ -8,6 +8,7 @@
 import css from './styles.css'
 import { setClientCtx } from './runtime.js'
 import { Workbench, WorkbenchIcon } from './workbench.js'
+import { wsLoad, wsApplyToStore, getStore, WORKBENCH_ID } from './store.js'
 
 const PANEL_ID = 'olap-workbench'
 const LABEL = 'OLAP 工作台'
@@ -16,6 +17,8 @@ export const inject = ['slots']
 
 export function apply(ctx) {
   setClientCtx(ctx)
+  // 预热工作区：读入内存后，切换 main 面板重新挂载可直接渲染，不再等 RPC 往返。
+  wsLoad(function () { wsApplyToStore(getStore(WORKBENCH_ID), WORKBENCH_ID) }, WORKBENCH_ID)
   ctx.effect(function () {
     const el = document.createElement('style')
     el.setAttribute('data-yh-olap-style', '1')

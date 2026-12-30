@@ -72,7 +72,8 @@ const wsMetaBySid = {}
 const wsTimers = {}
 function wsSafeName(s) { return String(s == null ? '' : s).replace(/[\\/:*?"<>|]/g, '_').trim() || 'unnamed' }
 function wsBaseOf(t) { return String(t.id || 1) }
-function wsMetaFor(sid) { return (wsMetaBySid[sid] = wsMetaBySid[sid] || { loaded: false, tabs: null }) }
+function wsMetaFor(sid) { return (wsMetaBySid[sid] = wsMetaBySid[sid] || { loaded: false, loading: null, tabs: null }) }
+function wsIsLoaded(sid) { return !!wsMetaFor(sid || WORKBENCH_ID).loaded }
 function wsNextTabId(st) {
   let m = 0
   if (st && st.tabs) m = Math.max.apply(null, st.tabs.map(function (x) { return x.id || 0 }))
@@ -120,49 +121,55 @@ function wsPersistAll(sid) {
 export function wsFlush(sid) { wsPersistAll(sid || WORKBENCH_ID) }
 function wsLoad(cb, sid) {
   const key = sid || WORKBENCH_ID
-  callHost('ws.workspace.list', { workbenchId: key }).then(function (r) {
-    const wm = wsMetaFor(key)
-    if (!r || !r.ok) { wm.loaded = true; if (cb) cb(); return }
-    const sqls = r.sql || []
-    if (!sqls.length) { wm.loaded = true; wm.tabs = null; if (cb) cb(); return }
-    const tabs = []
-    const valid = sqls.filter(function (f) { return /^\d+$/.test(f.name) })
-    const pAll = valid.map(function (f) {
-      const id = Number(f.name)
-      const nm = 'Tab' + id
-      return Promise.all([
-        callHost('ws.workspace.read', { workbenchId: key, kind: 'sql', name: f.name }),
-        callHost('ws.workspace.read', { workbenchId: key, kind: 'params', name: f.name }),
-      ]).then(function (rs) {
-        const sr = rs[0], pr = rs[1]
-        const t = { id: id, name: nm, sql: (sr && sr.ok) ? sr.content : '', params: {}, engine: '2', dsId: 2, wsFile: f.name }
-        if (pr && pr.ok) {
-          try {
-            const p = JSON.parse(pr.content)
-            if (p && typeof p === 'object') {
-              t.params = p
-              if (p.__name) t.name = p.__name
-              delete t.params.__name
-              if (p.__collectId) t.collectId = p.__collectId
-              delete t.params.__collectId
-              if (p.__engine) t.engine = String(p.__engine)
-              delete t.params.__engine
-              if (p.__dsId !== undefined && p.__dsId !== null) t.dsId = Number(p.__dsId)
-              delete t.params.__dsId
-              if (Array.isArray(p.__sessionConfigs)) t.sessionConfigs = p.__sessionConfigs
-              delete t.params.__sessionConfigs
-            }
-          } catch (e) { /* ignore */ }
-        }
-        tabs.push(t)
+  const wm = wsMetaFor(key)
+  const done = function () { if (cb) cb() }
+  if (wm.loaded) { done(); return }
+  if (!wm.loading) {
+    wm.loading = callHost('ws.workspace.list', { workbenchId: key }).then(function (r) {
+      if (!r || !r.ok) return false
+      const sqls = r.sql || []
+      if (!sqls.length) { wm.tabs = null; return true }
+      const tabs = []
+      const valid = sqls.filter(function (f) { return /^\d+$/.test(f.name) })
+      const pAll = valid.map(function (f) {
+        const id = Number(f.name)
+        const nm = 'Tab' + id
+        return Promise.all([
+          callHost('ws.workspace.read', { workbenchId: key, kind: 'sql', name: f.name }),
+          callHost('ws.workspace.read', { workbenchId: key, kind: 'params', name: f.name }),
+        ]).then(function (rs) {
+          const sr = rs[0], pr = rs[1]
+          const t = { id: id, name: nm, sql: (sr && sr.ok) ? sr.content : '', params: {}, engine: '2', dsId: 2, wsFile: f.name }
+          if (pr && pr.ok) {
+            try {
+              const p = JSON.parse(pr.content)
+              if (p && typeof p === 'object') {
+                t.params = p
+                if (p.__name) t.name = p.__name
+                delete t.params.__name
+                if (p.__collectId) t.collectId = p.__collectId
+                delete t.params.__collectId
+                if (p.__engine) t.engine = String(p.__engine)
+                delete t.params.__engine
+                if (p.__dsId !== undefined && p.__dsId !== null) t.dsId = Number(p.__dsId)
+                delete t.params.__dsId
+                if (Array.isArray(p.__sessionConfigs)) t.sessionConfigs = p.__sessionConfigs
+                delete t.params.__sessionConfigs
+              }
+            } catch (e) { /* ignore */ }
+          }
+          tabs.push(t)
+        })
       })
+      return Promise.all(pAll).then(function () { wm.tabs = tabs; return true })
+    }).catch(function () { return false }).then(function (ok) {
+      wm.loading = null
+      wm.loaded = !!ok
+      if (!ok) wm.tabs = null
+      return ok
     })
-    Promise.all(pAll).then(function () {
-      wm.loaded = true
-      wm.tabs = tabs
-      if (cb) cb()
-    })
-  })
+  }
+  wm.loading.then(done)
 }
 function wsApplyToStore(st, sid) {
   const key = sid || WORKBENCH_ID
@@ -232,6 +239,6 @@ function saveUiPrefs(patch) {
 export {
   makeStore, showToast, getStore, subscribeStore, emitStore, useStore, activeTab,
   sessionRows, sessionConfigsMap, sessionEnabledFor,
-  wsSafeName, wsBaseOf, wsNextTabId, wsNoteFile, wsNoteAllFiles, wsScheduleSave, wsPersistAll, wsLoad, wsApplyToStore,
+  wsSafeName, wsBaseOf, wsNextTabId, wsNoteFile, wsNoteAllFiles, wsScheduleSave, wsPersistAll, wsLoad, wsIsLoaded, wsApplyToStore,
   serializeState, loadUiPrefs, saveUiPrefs,
 }

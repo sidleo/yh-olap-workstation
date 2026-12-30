@@ -290,6 +290,9 @@ bash test/verify.sh
 ### 工作区 UI / 样式契约
 
 - 单实例 store（`getStore()` 内部仍按 key 存，key 固定 `'default'`）；`useStore()` 订阅。
+- 工作区文件读取在页面会话内缓存并去重并发请求（`wsMetaBySid.loaded/loading`）；插件 `apply` 预热工作区，
+  `Workbench` 的 `ready` 初值取 `wsIsLoaded`，切换 `main` 面板重新挂载时直接渲染已载入的标签，
+  不再重复请求、不再闪出「正在打开工作台…」。
 - 根容器 `.yh-olap-panel`；槽位/JS 里使用的类名（`workspace.js`/`tree.js`/`results.js`/
   `modals.js`）是验证脚本的锚点，**改名要同步 test/verify.sh**：
   `.yh-olap-tabsbar` `.yh-olap-tab` `.yh-olap-fbtn` `.yh-olap-fsel` `.yh-olap-tree-toggle`
@@ -385,6 +388,9 @@ Host 改动需重启 App 生效；只改 client 时刷新页面也会拉新 bund
 
 ## 更新历史（要点，详细见 git log）
 
+- **2026-12 2.2.1：修复重新打开工作台反复等待加载**
+  - 工作区读取结果在页面会话内缓存并去重，client `apply` 预热；切走再打开直接渲染已缓存标签，
+    不再每次显示「正在打开工作台…」。
 - **2026-12 2.2：适配 DSH 0.4.0-alpha.1**
   - `engines.dsh` 改 `^0.4.0-alpha.1`，包版本 2.2.0。
   - 助手工具根：DSH 0.4 的 CUA 把 `cua_run_code` 注册进 Agent 自身作用域，`tools.restrict`

@@ -2,7 +2,7 @@
 // 与 dsh-media-desk 同形态（main keyed slot + sidebar.panellist），不依赖 DSH 会话。
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { h } from './util.js'
-import { getStore, emitStore, useStore, loadUiPrefs, saveUiPrefs, wsLoad, wsApplyToStore, wsFlush, WORKBENCH_ID, activeTab } from './store.js'
+import { getStore, emitStore, useStore, loadUiPrefs, saveUiPrefs, wsLoad, wsIsLoaded, wsApplyToStore, wsFlush, WORKBENCH_ID, activeTab } from './store.js'
 import { loadDatasources, loadCollect } from './resources.js'
 import { callHost } from './rpc.js'
 import { Workspace } from './workspace.js'
@@ -74,7 +74,7 @@ export function Workbench() {
   const prefRef = useRef(loadUiPrefs())
   const narrow = width < 1120
   const compact = width < 880
-  const [ready, setReady] = useState(false)
+  const [ready, setReady] = useState(function () { return wsIsLoaded(SID) })
 
   const bump = useCallback(function () {
     const s = getStore(SID)

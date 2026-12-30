@@ -799,6 +799,34 @@ const lastAfter2 = await page.evaluate(() => {
   return { count: tabs.length, name: (tabs[0] && tabs[0].querySelector('.yh-olap-tab-name') || {}).textContent || '' }
 })
 log('lastTabResetNumber', lastAfter2.count === 1 && lastAfter2.name === 'Tab1')
+// 回归：离开工作台再回来，不重新请求 ws.workspace.list，也不闪出“正在打开工作台…”
+await page.evaluate(() => { const b = [...document.querySelectorAll('button')].find(x => (x.getAttribute('aria-label') || '') === '新建会话'); if (b) b.click() })
+await page.waitForTimeout(600)
+const reopen = await page.evaluate(async () => {
+  const origFetch = window.fetch
+  let wsList = 0
+  window.fetch = function (url, opts) {
+    try { if (String(url).indexOf('/api/yh-olap/rpc') >= 0 && JSON.parse((opts && opts.body) || '{}').method === 'ws.workspace.list') wsList++ } catch (e) {}
+    return origFetch.apply(this, arguments)
+  }
+  let sawLoading = false
+  const mo = new MutationObserver(() => { if (document.querySelector('.yh-olap-wb-loading')) sawLoading = true })
+  mo.observe(document.body, { childList: true, subtree: true })
+  const b = [...document.querySelectorAll('button')].find(x => (x.getAttribute('aria-label') || '') === 'OLAP 工作台')
+  if (b) b.click()
+  const t0 = performance.now()
+  while (performance.now() - t0 < 3000) {
+    if (document.querySelector('.yh-olap-wb-loading')) sawLoading = true
+    if (document.querySelector('[data-yh-olap-root] .cm-editor') && !document.querySelector('.yh-olap-wb-loading')) break
+    await new Promise(r => setTimeout(r, 16))
+  }
+  await new Promise(r => setTimeout(r, 200))
+  mo.disconnect()
+  window.fetch = origFetch
+  return { sawLoading: sawLoading, wsList: wsList, ready: !!document.querySelector('[data-yh-olap-root] .cm-editor') }
+})
+log('reopenNoLoading', reopen.ready && !reopen.sawLoading && reopen.wsList === 0)
+log('reopenDetail', JSON.stringify(reopen))
 console.log('BROWSER_JSON ' + JSON.stringify(out))
 await task.finish({ keep: [] })
 EOF
@@ -896,6 +924,7 @@ EOF
     echo "$J" | grep -q '"lastTabNoConfirm=true"' && ok "关闭标签不弹二次确认" || bad "关闭标签仍弹确认"
     echo "$J" | grep -q '"lastTabAutoNew=true"' && ok "关闭最后一个标签自动新建 Tab1" || bad "关闭最后一个标签后未自动新建 Tab1"
     echo "$J" | grep -q '"lastTabResetNumber=true"' && ok "连续关闭最后一个标签编号仍从 1 开始" || bad "连续关闭后编号继续递增"
+    echo "$J" | grep -q '"reopenNoLoading=true"' && ok "切走再打开工作台不重新请求、不闪加载占位" || bad "重新打开工作台仍重新加载/显示加载占位（$(echo "$J" | grep -o '"reopenDetail=[^,]*' | head -1)）"
     if find "$VWS" -name '*.sql' -exec grep -qs 'final_col' {} \; 2>/dev/null; then ok "工作区落盘（${VWS}）"; else bad "隔离工作区未见落盘文件"; fi
   else
     bad "浏览器脚本失败（$(tail -3 "$BROWSER_OUT" | tr '\n' ' ')）"
